@@ -36,6 +36,7 @@ from ..precision import MixedPrecision, kernel_factory
 from .kernels import (BC_DIRICHLET, BC_EXTRAPOLATE, BC_FARFIELD, BC_INFLOW, BC_INFLOW_TOTAL, BC_OUTFLOW,
                       BC_SLIP,
                       BC_WALL_ADIABATIC, BC_WALL_ISOTHERMAL, make_kernels)
+from .reductions import SumSquares
 
 # model constants
 CB1, SIGMA, CB2, KAPPA = 0.1355, 2.0 / 3.0, 0.622, 0.41
@@ -450,6 +451,7 @@ class SAModel:
         self.exact_fn = None  # verification: x (N, 3) -> nut at dirichlet ghosts
         self.source_fn = None  # verification: x (N, 3) -> nut forcing per unit volume (steady)
         self._src = {}
+        self._sumsq: SumSquares | None = None  # residual norm reduction, built on first use
         self.nut, self.R, self.D, self.L, self.U, self.G, self.Y, self.dn, self.dn2 = ({} for _ in range(9))
         for sb in solver.subs:
             pad = sb.padded_shape_cells(ng)
@@ -505,13 +507,10 @@ class SAModel:
                                        dtype=self.mp.residual.scalar, device=d.sub.device)
 
     def residual_norm(self) -> float:
-        tot, n = 0.0, 0
-        for sid in self.R:
-            v = self.s.interior(self.s.metrics[sid].vol.numpy()).astype(np.float64)
-            r = self.R[sid].numpy().astype(np.float64) / v
-            tot += float((r**2).sum())
-            n += r.size
-        return float(np.sqrt(tot / max(n, 1))) / self.nut_inf
+        if self._sumsq is None:
+            self._sumsq = SumSquares(self.s, 1)
+        tot, n = self._sumsq(self.R)
+        return float(np.sqrt(tot[0] / max(n, 1))) / self.nut_inf
 
     def implicit_step(self, cfl: float, rcfg, zebra: bool) -> None:
         """Segregated scalar backward-Euler step: assemble, line sweeps, nut += dnut."""
@@ -563,7 +562,8 @@ class SAModel:
                     self.dn, self.dn2 = self.dn2, self.dn
                 s.halo.exchange(self.dn, stages=(0,))
             done = sweep + 1
-            if check and sweep_converged([(self.dn[i], self.dn2[i]) for i in self.dn], ng, rcfg.sweep_tolerance):
+            if check and sweep_converged([(self.dn[i], self.dn2[i]) for i in self.dn], ng, rcfg.sweep_tolerance,
+                                         self.mp.solve):
                 break
         return done
 

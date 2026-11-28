@@ -47,6 +47,7 @@ import numpy as np
 import warp as wp
 
 from ..precision import MixedPrecision, kernel_factory
+from .reductions import max_abs
 
 
 @kernel_factory
@@ -231,7 +232,7 @@ class FGMRES:
     # ---- deterministic reductions ---------------------------------------------------------
     def _gather(self, key: str, nvec: int) -> np.ndarray:
         for w in self.ws.values():
-            self.pbuf[w["parent"]][(slice(0, nvec),) + w["sl"]] = w[key].numpy()[:nvec]
+            self.pbuf[w["parent"]][(slice(0, nvec),) + w["sl"]] = w[key][:nvec].numpy()  # copy these rows only
         tot = np.zeros(nvec)
         for p in sorted(self.pbuf):
             tot += self.pbuf[p][:nvec].sum(axis=(1, 2))
@@ -346,7 +347,7 @@ class FGMRES:
         self.sweeps = 0
         t = self.turb
         if self.coupled:  # nut scale: max |nut| (a max norm: independent of the partitioning)
-            nmax = max(float(np.abs(self.s.interior(a.numpy())).max()) for a in t.nut.values())
+            nmax = max_abs(t.nut.values(), ng, self.imp.mp.residual)
             self.wnu = 1.0 / max(nmax, t.nut_inf)
         for sid, w in self.ws.items():
             L = imp.lines[sid]

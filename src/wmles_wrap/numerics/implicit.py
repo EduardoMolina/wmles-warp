@@ -67,6 +67,7 @@ from .integrator import bc_code
 from .kernels import (BC_INFLOW_TOTAL, BC_OUTFLOW, BC_SLIP, BC_WALL_ADIABATIC, BC_WALL_ISOTHERMAL,
                       make_kernels)
 from .mixed import block_kernels, mixed_kernels
+from .reductions import max_diff
 
 log = logging.getLogger("wmles_wrap")
 
@@ -670,15 +671,11 @@ def check_kernels(mp: MixedPrecision):
     return k_bad5, k_bad1
 
 
-def sweep_converged(pairs, ng: int, tol: float) -> bool:
+def sweep_converged(pairs, ng: int, tol: float, prec) -> bool:
     """max|new - old| <= tol max|new| over all interior cells (max norms do not depend on the
-    summation order, so the sweep count is the same for every partitioning)."""
-    num = den = 0.0
-    for new, old in pairs:
-        a = new.numpy()[ng:-ng, ng:-ng, ng:-ng]
-        b = old.numpy()[ng:-ng, ng:-ng, ng:-ng]
-        num = max(num, float(np.abs(a - b).max()))
-        den = max(den, float(np.abs(a).max()))
+    summation order, so the sweep count is the same for every partitioning). ``prec``: the solve
+    precision of the arrays."""
+    num, den = max_diff(pairs, ng, prec)
     return num <= tol * den
 
 
@@ -841,7 +838,8 @@ class ImplicitSolver:
                         L.dq, L.dq2 = L.dq2, L.dq
                 s.halo.exchange({sid: L.dq for sid, L in self.lines.items()}, stages=(0,))
             done = sweep + 1
-            if check and sweep_converged([(L.dq, L.dq2) for L in self.lines.values()], ng, self.cfg.sweep_tolerance):
+            if check and sweep_converged([(L.dq, L.dq2) for L in self.lines.values()], ng, self.cfg.sweep_tolerance,
+                                         self.mp.solve):
                 break
         self.last_sweeps = done
         return done

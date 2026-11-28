@@ -56,7 +56,8 @@ def read_tmr(name: str) -> dict[str, dict[int, float]]:
     return out
 
 
-def run(level: int, partitions: int = 1, max_iterations: int = 1000, rans: dict | None = None, order: int = 2):
+def run(level: int, partitions: int = 1, max_iterations: int = 1000, rans: dict | None = None, order: int = 2,
+        device: str = "cpu"):
     grid = GRIDS[level]
     tmp = Path(tempfile.mkdtemp())
     fmt = "cgns" if level == 0 else "plot3d"
@@ -70,7 +71,7 @@ def run(level: int, partitions: int = 1, max_iterations: int = 1000, rans: dict 
         "rans": {"turbulence": "sa", "max_iterations": max_iterations, "tolerance": 1e-10, **(rans or {})},
         "boundaries": BCS[fmt],
         "run": {"log_every": 10**6}, "output": {"dir": str(tmp / "out")},
-        "parallel": {"devices": ["cpu"], "partitions": partitions}}, case_dir=TMR))
+        "parallel": {"devices": [device], "partitions": partitions}}, case_dir=TMR))
     t0 = time.perf_counter()
     converged = s.run_steady()
     (b, _), wd = next(iter(wall_data(s, order=order).items()))  # the plate (kmin of the plate block)

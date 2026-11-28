@@ -45,6 +45,7 @@ from .kernels import (
     vec5d,
     vec16d,
 )
+from .reductions import SumSquares
 
 # SSP-RK3 (Shu & Osher): U^{(s)} = a_s U^n + b_s (U^{(s-1)} + dt L(U^{(s-1)})), stage time c_s
 SSPRK3 = ((0.0, 1.0, 0.0), (0.75, 0.25, 1.0), (1.0 / 3.0, 2.0 / 3.0, 0.5))
@@ -160,6 +161,7 @@ class Integrator:
         # statistics
         self.stats_count = 0
         self.stats: dict[int, wp.array] = {}
+        self._sumsq: SumSquares | None = None  # residual norm reduction, built on first use
 
     # ---- setup ----------------------------------------------------------------------------
     def _make_params(self):
@@ -498,11 +500,7 @@ class Integrator:
 
     def residual_norms(self) -> np.ndarray:
         """RMS of dU/dt (= R/V) over all interior cells, per conservative variable."""
-        tot = np.zeros(5)
-        n = 0
-        for sid, d in self.data.items():
-            v = self.s.interior(self.s.metrics[sid].vol.numpy()).astype(np.float64)
-            r = d.R.numpy().astype(np.float64) / v[..., None]
-            tot += (r**2).sum(axis=(0, 1, 2))
-            n += v.size
+        if self._sumsq is None:
+            self._sumsq = SumSquares(self.s, 5)
+        tot, n = self._sumsq({sid: d.R for sid, d in self.data.items()})
         return np.sqrt(tot / max(n, 1))

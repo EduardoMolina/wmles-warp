@@ -442,8 +442,29 @@ increment below).
   then a limiter plateau. C_L 0.569, C_D 0.0345 at α = 2.5° (unconverged, coarsest grid, no C_L
   driver). Good enough to develop M2–M5 on; deep convergence is R5.
 
+**GPU preparation (before M4).** The implicit solver has only run on the CPU build.
+- *Done: no full-field host copies in the solver loop*
+  ([numerics/reductions.py](../src/wmles_wrap/numerics/reductions.py)). The adaptive sweep test, the
+  mean-flow and SA residual norms and the Krylov ν̃ scale copied whole fields to the host every sweep
+  or iteration. Maxima are now reduced on the device; sums run along lines on the device and over
+  lines on the host in parent-block order, so the residual norms are also bitwise
+  partition-independent now. A test checks that an iteration reads back at most m + 1 values per
+  line. 2DZP iteration counts, C_f and C_D are unchanged.
+- *Done: [verification/gpu_check.py](../verification/gpu_check.py)*, to run on one GPU (CPU smoke
+  test passes; **not yet run on a GPU**): converged 2DZP against the CPU; repeatability and 1 vs 4
+  partitions bit for bit (the CPU build runs kernels serially and cannot show data races); timings
+  of each piece of an outer iteration and of the multigrid levels; line sweeps with FP64 vs FP32
+  inputs; device memory per cell.
+- *Memory, measured on the CPU* (allocated arrays, one 393k-cell block, SA): FP64 residual 1205
+  B/cell with relax, 1945 with JFNK (m = 10), 2087 with JFNK and the multigrid levels; FP32 residual
+  908 / 1591 / 1713. This is up to 3× the ~700 B/cell assumed in R5.
+- *Open, to be decided from the GPU timings:* FP32 copies of W and metrics for the sweeps (they now
+  convert FP64 inputs in every sweep), the depth of the multigrid hierarchy (one thread per line
+  leaves coarse levels with little parallelism) and the M4 sweep counts.
+
 **Next:**
-- GPU timing on g6e: the per-line sweeps parallelize worse than the residual, so the balance differs.
+- Run `gpu_check.py` on a g5 (A10G), then g6e (L40S): the per-line sweeps parallelize worse than the
+  residual, so the balance differs from the CPU.
 - **Geometric linear multigrid preconditioner** (the decision above). It gives the coupling across
   the lines that both relax and FGMRES lack on 2DB.
   - **M1. Coarse grids (done, [grid/coarsen.py](../src/wmles_wrap/grid/coarsen.py)).**
@@ -562,7 +583,9 @@ increment below).
     freezing or a smoother limiter), and the transonic CFL ramp (`cfl_max` 200 on L1).
   - A C_L driver that adjusts α to reach the target C_L.
   - Force and moment breakdown by component (wing, fuselage).
-- **Memory:** about 700 B/cell, so about 30 M cells per A10G and about 60 M per L40S.
+- **Memory:** the estimate below (about 700 B/cell, about 30 M cells per A10G and 60 M per L40S) is
+  too low: the R4 code measures ~2100 B/cell with JFNK and multigrid (R4, "GPU preparation"), about
+  10 M cells per A10G and 20 M per L40S, unless it is reduced first.
   - FP64 Q, R, W and gradients: about 260 B.
   - FP32 L/D/U line blocks: 300 B.
   - δQ, RHS, metrics and SA: about 150 B.

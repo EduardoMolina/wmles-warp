@@ -419,6 +419,29 @@ increment below).
   adaptive ≤ 128 sweeps, which this grid needs). JFNK on 353×161 not measured yet. Profile (2DZP 13 056, JFNK): 47 %
   preconditioner sweeps, 36 % residual evaluations, 8 % dot products and vector updates.
 
+**CRM L1 start-up (wall flux; [cases/crm/case_l1.yaml](../cases/crm/case_l1.yaml),
+[verification/crm_l1.py](../verification/crm_l1.py)).**
+- *Symptom.* The impulsive start (M 0.85, SA, CFL 5) diverged at iteration 4. The same happened
+  laminar, at M 0.5 and inviscid, while a uniform free stream with far field everywhere was
+  preserved to round-off (metrics and all 78 interfaces correct).
+- *Cause.* Wall/slip faces took the central average of the first cell and its mirror ghost. For
+  a no-slip mirror that carries a momentum flux ρu(u·n) through the wall (slip: ρ(u·n)² n), which
+  is zero only when u·n = 0 in the first cell. At the blunt trailing edge (root and tip) the start
+  gives first cells moving away from the wall at ~0.5 a. The term pushes them further away: the
+  base cells expanded to vacuum (u → 2.4 U∞), and the operator's wall-cell blocks turned
+  indefinite (an eigenvalue of −1.4 V/Δτ on a line), so the line solves diverged.
+- *Fix.* Wall/slip faces carry (0, p_w S, 0), with p_w from the reflecting-wall Riemann problem of
+  the first cell: p + ρa u·n in compression, isentropic in expansion, C¹ at u·n = 0. `k_assemble`
+  linearizes it exactly (`wall_jac`). No indefinite diagonal blocks remain anywhere on L1.
+- *Safety net.* A non-finite linear correction is redone at a tenth of the CFL, which then caps
+  the ramp and doubles back.
+- *TMR.* Rerun on all grids: the finest-grid values are unchanged to the printed digits;
+  coarse-grid changes are ≤ 0.1 % and shrink with refinement (verification/README.md).
+- *Remaining start-up limit.* At CFL ≈ 1500 the forming shock (upper wing surface) makes the
+  near-Newton step overshoot. With `cfl_max` 200: 300 iterations, no retries, a 1.6e-5 drop,
+  then a limiter plateau. C_L 0.569, C_D 0.0345 at α = 2.5° (unconverged, coarsest grid, no C_L
+  driver). Good enough to develop M2–M5 on; deep convergence is R5.
+
 **Next:**
 - GPU timing on g6e: the per-line sweeps parallelize worse than the residual, so the balance differs.
 - **Geometric linear multigrid preconditioner** (the decision above). It gives the coupling across
@@ -503,6 +526,11 @@ increment below).
   - Degenerate (collapsed) faces and edges at the wing tip and at the fuselage nose and tail. This
     needs zero-area-face guards in the metrics, gradients and line solver.
   - A symmetry-plane BC: the existing `slip` BC with mirror ghosts, checked on this geometry.
+  - Done (found on L1 in R4): the impermeable-wall flux on wall/slip faces and the CFL back-off
+    after a non-finite linear correction (R4, "CRM L1 start-up"). L1 has no zero-area faces; its
+    worst cells are the warped ones at the blunt trailing edge (root and tip).
+  - Deep convergence: the van Albada limiter plateaus near a 1e-5 drop at the shock (limiter
+    freezing or a smoother limiter), and the transonic CFL ramp (`cfl_max` 200 on L1).
   - A C_L driver that adjusts α to reach the target C_L.
   - Force and moment breakdown by component (wing, fuselage).
 - **Memory:** about 700 B/cell, so about 30 M cells per A10G and about 60 M per L40S.

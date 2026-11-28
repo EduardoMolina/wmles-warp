@@ -27,7 +27,7 @@ def test_coflowing_jet_coarse():
     assert ok and n == 1280 and it < 400
     for u, ref in zip(us, (0.502203, 0.407499, 0.326802)):
         assert abs(u - ref) < 1.5e-3
-    assert cd == pytest.approx(7.333812e-3, rel=1e-5)
+    assert cd == pytest.approx(7.340867e-3, rel=1e-5)
 
 
 def test_bump_coarse():
@@ -38,7 +38,7 @@ def test_bump_coarse():
 
     n, cfs, _, it, ok, _ = sa_bump.run(4)
     assert ok and n == 3520 and it < 400
-    for c, ref in zip(cfs, (5.264675e-3, 5.711130e-3, 2.680479e-3)):
+    for c, ref in zip(cfs, (5.264461e-3, 5.710866e-3, 2.680395e-3)):
         assert c == pytest.approx(ref, rel=1e-5)
     for c, ref in zip(cfs[:2], (5.33636e-3, 5.73478e-3)):  # CFL3D, same grid
         assert c == pytest.approx(ref, rel=0.015)
@@ -53,7 +53,7 @@ def test_naca0012_coarse():
 
     n, nodes, c, it, ok, _ = sa_naca0012.run(7)
     assert ok and n == 3584 and nodes == 3729 and it < 500
-    assert c["CL"] == pytest.approx(1.054257, rel=1e-5)
-    assert c["CD"] == pytest.approx(0.02441090, rel=1e-5)
-    assert c["CMy"] == pytest.approx(0.002824214, rel=1e-4)
+    assert c["CL"] == pytest.approx(1.054305, rel=1e-5)
+    assert c["CD"] == pytest.approx(0.02439071, rel=1e-5)
+    assert c["CMy"] == pytest.approx(0.002825758, rel=1e-4)
     assert c["CD"] == pytest.approx(c["CDp"] + c["CDv"], rel=1e-12)

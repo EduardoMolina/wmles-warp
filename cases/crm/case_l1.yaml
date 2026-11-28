@@ -21,6 +21,7 @@ solver: {mode: rans}
 rans:
   turbulence: sa
   max_iterations: 2000
+  cfl_max: 200.0           # transonic start-up: the SER ramp to 1e4 destabilizes the forming shock (CFL ~1500)
   tolerance: 1.0e-08
 boundaries:
   - {patches: [BCWallViscousHeatFlux], type: wall}

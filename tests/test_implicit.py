@@ -159,3 +159,37 @@ def test_rans_config_validation(tmp_path):
     with pytest.raises(ConfigError, match="rans.smoother"):
         config_from_dict({**base, "sgs": {"model": "none"}, "wall_model": {"type": "none"},
                           "rans": {"smoother": "point"}})
+
+
+def test_nonfinite_linear_correction_is_retried_at_lower_cfl(tmp_path):
+    """A linear solve that returns a non-finite correction is redone at a tenth of the CFL, which
+    then caps the SER ramp and doubles back; the state never sees the NaN and the run converges
+    to the same solution."""
+    ref = _plate(tmp_path / "ref")
+    assert ref.run_steady()
+    s = _plate(tmp_path / "nan")
+    imp = ImplicitSolver(s)
+    s.implicit = imp
+    relax = imp.relax
+    calls = []
+
+    def poisoned(sweeps=None):
+        n = relax(sweeps)
+        calls.append(n)
+        if len(calls) == 3:  # third outer iteration
+            d = imp.lines[0].dq.numpy()
+            d[s.ng + 1, s.ng, s.ng + 2, 0] = np.nan
+            imp.lines[0].dq.assign(d)
+        return n
+
+    imp.relax = poisoned
+    for _ in range(3):
+        imp.iterate()
+    assert imp.retries == 1 and len(calls) == 4
+    cfl_bad = ref.implicit.history[2][1]
+    assert imp.history[2][1] == pytest.approx(float(f"{0.1 * cfl_bad:.4g}"))
+    assert imp.cfl_cap == pytest.approx(2.0 * imp.history[2][1])
+    assert all(np.isfinite(a).all() for a in s.parent_states())
+    assert s.run_steady()
+    for a, b in zip(ref.parent_states(), s.parent_states()):
+        assert np.abs(a - b).max() < 1e-8 * np.abs(a).max()

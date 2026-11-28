@@ -198,6 +198,20 @@ def make_kernels(prec: Precision):
         return vec5(rho_un, m[0], m[1], m[2], rho_un * H)
 
     @wp.func
+    def wall_pressure(W: vec5, un: scalar, p: Params) -> scalar:
+        """Pressure on an impermeable wall face from the reflecting-wall Riemann problem with the
+        first cell W, un = u.n with n out of the cell into the wall: acoustic compression
+        p + rho a un (un > 0) and isentropic expansion p (1 + (gamma-1)/2 un/a)^(2 gamma/(gamma-1))
+        (un < 0; zero at the cavitation limit). C1 at un = 0, where both are p + rho a un."""
+        g = p.gamma
+        a = wp.sqrt(g * W[4] / W[0])
+        pw = W[4] + W[0] * a * un
+        if un < zero:
+            X = wp.max(one + half * (g - one) * un / a, zero)
+            pw = W[4] * wp.pow(X, two * g / (g - one))
+        return pw
+
+    @wp.func
     def van_albada(a: scalar, b: scalar, e: scalar) -> scalar:
         """Smooth limited slope (van Albada); unlimited average for |a|, |b| << sqrt(e)."""
         return (a * (b * b + e) + b * (a * a + e)) / (a * a + b * b + two * e)
@@ -554,10 +568,19 @@ def make_kernels(prec: Precision):
         wall_face = (fa == 0 and nodiss_lo == 1) or (fa == nfaces - 1 and nodiss_hi == 1)
         flux = vec5()
         if p.flux_type == 1:
-            # Roe-MUSCL: van Albada primitive reconstruction from two cells per side; on wall/slip
-            # faces first-order mirrored states and no dissipation (pressure flux only)
+            # Roe-MUSCL: van Albada primitive reconstruction from two cells per side. Wall/slip
+            # faces carry the impermeable-wall flux (0, p_w S, 0) with p_w from the first cell
+            # (wall_pressure). The central average of the mirrored states would add rho u (u.n)
+            # (no-slip mirror) or rho (u.n)^2 n (slip mirror) wherever the first cell has a
+            # wall-normal velocity, which drives cells moving away from a wall further away
+            # (CRM blunt trailing edge at start-up: expansion to vacuum, divergence).
             if wall_face:
-                flux = half * (euler_flux(WL, Sf, p) + euler_flux(WR, Sf, p))
+                pw = scalar(0.0)
+                if fa == 0 and nodiss_lo == 1:
+                    pw = wall_pressure(WR, -wp.dot(velocity(WR), Sf) / wp.length(Sf), p)
+                else:
+                    pw = wall_pressure(WL, wp.dot(velocity(WL), Sf) / wp.length(Sf), p)
+                flux = vec5(zero, pw * Sf[0], pw * Sf[1], pw * Sf[2], zero)
             else:
                 WLL = W[2 * iL - iR, 2 * jL - jR, 2 * kL - kR]
                 WRR = W[2 * iR - iL, 2 * jR - jL, 2 * kR - kL]

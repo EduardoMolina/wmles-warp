@@ -14,8 +14,11 @@ area vector S and neighbour j:
 
     off-diagonal  O_f = 1/2 A(Q_j, S) - E_f - K_f dV/dU(Q_j)
     diagonal      D_i = lambda_i / CFL I + sum_f (E_f + K_f dV/dU(Q_i))
-                        + sum_{wall/slip f} [1/2 A(Q_g, S) B + K_f (dV/dU(Q_i) - dV/dU(Q_g) B)]
+                        + sum_{wall/slip f} [W_f + K_f (dV/dU(Q_i) - dV/dU(Q_g) B)]
                                                                      (those f not in the sum)
+    W_f = d(0, p_w S, 0)/dU_i - 1/2 A(Q_i, S) for the roe_muscl impermeable-wall flux (p_w of the
+          reflecting-wall Riemann problem, kernels.wall_pressure), 1/2 A(Q_g, S) B for the
+          central average of mirrored states (keep_pe residual)
     E_f = eps c_i I (Rusanov, c_i = 1/2 max_{i,j}(|u.S| + a |S|)) or eps/2 |A_roe(S)| (Roe: the
           residual's Roe average and entropy fix, all eigenvalues floored at
           rans.jacobian_entropy_fix * a); eps = rans.implicit_dissipation (default 1),
@@ -42,7 +45,9 @@ the parity of their parent-block off-line indices (red-black line Gauss-Seidel, 
 after every colour/sweep, so the iteration does not depend on the partitioning.
 
 The CFL follows switched evolution relaxation (SER), rounded to 4 significant digits so that the
-round-off of the global norm (summation order) cannot make runs partitioning-dependent.
+round-off of the global norm (summation order) cannot make runs partitioning-dependent. A linear
+solve that returns a non-finite correction is redone at a tenth of the CFL (up to three times);
+that CFL then caps the ramp and doubles every iteration, so the state never sees the NaN.
 """
 
 # NOTE: no "from __future__ import annotations": Warp must resolve closure types in kernel signatures.
@@ -337,6 +342,32 @@ def implicit_kernels(mp: MixedPrecision):
         return dU_dW(Wg, g) * Mw * dW_dU(Wi, g)
 
     @wp.func
+    def wall_jac(Wi: v5, S: v3, p: Params):
+        """d/dU_i of the roe_muscl impermeable-wall flux (0, p_w S, 0), S outward (into the wall);
+        p_w(rho, u.n, p) as kernels.wall_pressure."""
+        g = s(p.gamma)
+        g1 = g - one
+        n = S / wp.length(S)
+        rho = Wi[0]
+        pr = Wi[4]
+        a = wp.sqrt(g * pr / rho)
+        un = wp.dot(v3(Wi[1], Wi[2], Wi[3]), n)
+        # dp_w / d(rho, u.n, p)
+        d_rho = half * a * un
+        d_un = rho * a
+        d_p = one + half * g * un / a
+        if un < zero:
+            X = wp.max(one + half * g1 * un / a, zero)
+            e = two * g / g1
+            c = pr * e * wp.pow(X, e - one) * half * g1 * un / a  # -p dX/d(ln a) e X^(e-1); a ~ sqrt(p/rho)
+            d_rho = half * c / rho
+            d_un = pr * g * wp.pow(X, e - one) / a
+            d_p = wp.pow(X, e) - half * c / pr
+        dW = v5(d_rho, d_un * n[0], d_un * n[1], d_un * n[2], d_p)
+        row = wp.transpose(dW_dU(Wi, g)) * dW
+        return wp.outer(v5(zero, S[0], S[1], S[2], zero), row)
+
+    @wp.func
     def open_ghost(code: int, S: v3, Wi: v5, Wg: v5, p: Params):
         """B with ghost dQ = B dQ_i for the outflow and inflow_total ghosts (k_bc), S outward.
         Outflow: rho, u from the interior, p fixed (subsonic). inflow_total: the ghost is a function
@@ -438,7 +469,13 @@ def implicit_kernels(mp: MixedPrecision):
                     # wall/slip: exact central inviscid part (no dissipation in the residual there)
                     # and the viscous part, with the linearized ghost state dQ_g = B dQ_i
                     B = mirror(code, S, Wi, Wj, p)
-                    Dm = Dm + half * jac_mat(Wj, S, g) * B + K * (dV_dU(Wi, p) - dV_dU(Wj, p) * B)
+                    if p.flux_type == 1:
+                        # roe_muscl: impermeable-wall flux (0, p_w S, 0) of the first cell; its own
+                        # 1/2 A(Q_i, S) is in the GCL-cancelled sum, so it is taken out here
+                        Dm = Dm + wall_jac(Wi, S, p) - half * jac_mat(Wi, S, g)
+                    else:
+                        Dm = Dm + half * jac_mat(Wj, S, g) * B
+                    Dm = Dm + K * (dV_dU(Wi, p) - dV_dU(Wj, p) * B)
                 else:
                     Dm = Dm + diss_mat(Wi, Wj, S, jc, p) + K * dV_dU(Wi, p)
                     if (not inside) and (code == outflow or code == inflow_t):
@@ -602,7 +639,35 @@ def implicit_kernels(mp: MixedPrecision):
             alpha = r_half * alpha
         U[i, j, k] = Uc + alpha * d
 
-    return k_assemble, k_line, k_update, k_apply
+    @wp.kernel(module="unique")
+    def k_wall_jac(W: wp.array(dtype=rv5), S: wp.array(dtype=rv3), p: Params, J: wp.array(dtype=m55)):
+        """wall_jac for a list of primitive states and outward area vectors (tests)."""
+        i = wp.tid()
+        J[i] = wall_jac(to_s5(W[i]), to_s3(S[i]), p)
+
+    return k_assemble, k_line, k_update, k_apply, k_wall_jac
+
+
+@kernel_factory
+def check_kernels(mp: MixedPrecision):
+    """Flag non-finite interior corrections (vec5 mean flow, scalar SA): flag[0] = 1."""
+    v5, s = mp.solve.vec5, mp.solve.scalar
+
+    @wp.kernel(module="unique")
+    def k_bad5(x: wp.array3d(dtype=v5), ng: int, flag: wp.array(dtype=int)):
+        a, b, c = wp.tid()
+        v = x[a + ng, b + ng, c + ng]
+        for k in range(5):
+            if not wp.isfinite(v[k]):
+                flag[0] = 1
+
+    @wp.kernel(module="unique")
+    def k_bad1(x: wp.array3d(dtype=s), ng: int, flag: wp.array(dtype=int)):
+        a, b, c = wp.tid()
+        if not wp.isfinite(x[a + ng, b + ng, c + ng]):
+            flag[0] = 1
+
+    return k_bad5, k_bad1
 
 
 def sweep_converged(pairs, ng: int, tol: float) -> bool:
@@ -673,8 +738,13 @@ class ImplicitSolver:
         self.s = solver
         self.cfg = solver.cfg.rans
         self.mp = get_mixed(solver.prec.name, self.cfg.solve_precision)
-        self.k_assemble, self.k_line, self.k_update, self.k_apply = implicit_kernels(self.mp)
+        self.k_assemble, self.k_line, self.k_update, self.k_apply, self.k_wall_jac = implicit_kernels(self.mp)
         self.k_rhs, _ = mixed_kernels(self.mp)
+        self.k_bad5, self.k_bad1 = check_kernels(self.mp)
+        # CFL cap after a non-finite linear correction (retried at a tenth of the CFL); it doubles
+        # every iteration until it passes rans.cfl_max
+        self.cfl_cap = math.inf
+        self.retries = 0
         self.I = solver.integrator
         self.jacobian = jacobian_type(solver.cfg)
         self.jc = wp.types.vector(4, self.mp.solve.scalar)(
@@ -767,6 +837,34 @@ class ImplicitSolver:
         self.last_sweeps = done
         return done
 
+    MAX_RETRIES = 3
+
+    def _nonfinite(self, turb: bool = False) -> bool:
+        """True if the mean-flow (or, with ``turb``, the SA) correction has a non-finite entry."""
+        ng = self.s.ng
+        flags = {}
+        for sid, d in self.I.data.items():
+            dev = d.sub.device
+            if dev not in flags:
+                flags[dev] = wp.zeros(1, dtype=int, device=dev)
+            if turb:
+                wp.launch(self.k_bad1, dim=d.sub.nc, inputs=[self.turb.dn[sid], ng, flags[dev]], device=dev)
+            else:
+                wp.launch(self.k_bad5, dim=d.sub.nc, inputs=[self.lines[sid].dq, ng, flags[dev]], device=dev)
+        return any(int(f.numpy()[0]) for f in flags.values())
+
+    def _backoff(self, cfl: float, attempt: int) -> float:
+        """The CFL to retry a non-finite linear solve with (a tenth), also capping the next ones."""
+        if attempt >= self.MAX_RETRIES:
+            raise FloatingPointError(f"non-finite linear correction at iteration {self.iteration + 1} after "
+                                     f"{self.MAX_RETRIES} CFL reductions (CFL {cfl})")
+        new = float(f"{cfl * 0.1:.4g}")
+        log.warning("iteration %d: non-finite linear correction at CFL %.4g; retrying at CFL %.4g",
+                    self.iteration + 1, cfl, new)
+        self.cfl_cap = new
+        self.retries += 1
+        return new
+
     def update(self) -> None:
         s, ng = self.s, self.s.ng
         lim = self.mp.residual.scalar(self.cfg.relax_limit)
@@ -787,21 +885,36 @@ class ImplicitSolver:
                 self.res0_turb = rt if rt > 0 else 1.0
         if self.res0 is None:
             self.res0 = res if res > 0 else 1.0
-        cfl = self.cfl(res)
-        self.assemble(cfl)
+        cfl = min(self.cfl(res), self.cfl_cap)
         coupled = self.krylov is not None and self.krylov.coupled
-        if coupled:
-            self.turb.assemble(cfl)
-        if self.krylov is not None:
-            self.last_linear = self.krylov.solve()
-        else:
-            self.last_linear = self.relax()
+        for attempt in range(self.MAX_RETRIES + 1):
+            self.assemble(cfl)
+            if coupled:
+                self.turb.assemble(cfl)
+            if self.krylov is not None:
+                self.last_linear = self.krylov.solve()
+            else:
+                self.last_linear = self.relax()
+            if not (self._nonfinite() or (coupled and self._nonfinite(turb=True))):
+                break
+            cfl = self._backoff(cfl, attempt)
         self.update()
         if self.turb is not None:
             if coupled:
                 self.turb.update()
             else:
-                self.turb.implicit_step(cfl, self.cfg, self.cfg.smoother == "zebra")
+                ct = cfl
+                for attempt in range(self.MAX_RETRIES + 1):
+                    self.turb.assemble(ct)
+                    self.turb.relax(self.cfg, self.cfg.smoother == "zebra")
+                    if not self._nonfinite(turb=True):
+                        break
+                    ct = self._backoff(ct, attempt)
+                self.turb.update()
+        if math.isfinite(self.cfl_cap):
+            self.cfl_cap *= 2.0
+            if self.cfl_cap >= self.cfg.cfl_max:
+                self.cfl_cap = math.inf
         self.iteration += 1
         self.history.append((self.iteration, cfl, res, per, rt, self.last_linear))
         return res

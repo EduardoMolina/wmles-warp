@@ -71,11 +71,19 @@ At 64³ the curves move toward the DNS, but none has converged: all peak about 1
 | TMR NACA 0012, α = 10°, SA, family II | `sa_naca0012.py` | see below |
 | FGMRES / Jacobian-free Newton–Krylov (R4): operator solve, product vs central differences, coupled SA, partitioning | `tests/test_krylov.py`; `--rans '{linear_solver: fgmres}'` on the `sa_*.py` scripts | true linear residual 1e-9; product within 1e-6; bitwise partition-independent; 2DZP SA 526/245/246 → 79/89/126 iterations, same C_f (CPU wall time not lower yet, plan_rans.md R4) |
 | Multigrid coarse levels (R4 M1): coarsening rules, aligned cuts, nested TMR family, partitioning, CRM L1 | `tests/test_multigrid.py` | coarsened 2DZP 69×49 = 35×25 file bit for bit (and identical implicit iterations); coarse residuals bitwise equal for 1 and 4 partitions; CRM L1 5 levels (638 976 → 288 cells), all 78 interfaces matched, positive volumes |
+| Impermeable-wall flux (roe_muscl): wall/slip faces carry (0, p_w S, 0), p_w of the reflecting-wall Riemann problem; its linearization in the implicit operator | `tests/test_wall_flux.py` | face flux equals the formula to 1e-13 (compression and expansion walls); operator wall term equals the finite-difference Jacobian to 1e-6 on both branches and at u.n = 0 |
+| Non-finite linear correction retried at a tenth of the CFL | `tests/test_implicit.py::test_nonfinite_linear_correction_is_retried_at_lower_cfl` | the state never sees the NaN; same converged solution |
+| CRM wing-body, DPW-5 grid L1 (development, fixed alpha = 2.5 deg, `cfl_max` 200) | `crm_l1.py` | 300 iterations without CFL retries, residual drop 1.6e-5 (limiter plateau), C_L 0.569, C_D 0.0345 (not a DPW result: no C_L driver, unconverged, coarsest grid) |
 
 All TMR runs use `numerics.flux: roe_muscl` with `numerics.limiter: none` (unlimited κ = 1/3 MUSCL, as
 CFL3D runs these subsonic cases). The default van Albada limiter clips smooth peaks: on the NACA 0012
 it gave +59 % pressure drag on family II.6 (C_Dp 0.0141 vs CFL3D 0.0089), on the TMR bump and plate it
 mainly degraded the coarse grids.
+
+The tables below were rerun after the wall/slip faces switched from the central average of mirrored
+states to the impermeable-wall flux (R4, found on the CRM): on the finest grids every printed digit
+is unchanged; on the coarse grids the changes are at most 0.1 % (2DCJ 1 280-cell C_D) and shrink with
+refinement, and several runs need fewer iterations.
 
 TMR 2DZP with SA, TMR boundary conditions (inflow_total: p0/p∞ = 1.02828, T0/T∞ = 1.008; back
 pressure p/p∞ = 1; Riemann far field), C_f from the two-cell wall derivative (`post/surface.py`),
@@ -84,10 +92,10 @@ C_D = ½∫₀² C_f dx, each grid converged to a 1e-10 residual drop (545×385 
 | N cells | iterations | C_f(0.97) | CFL3D | FUN3D | C_D | CFL3D | FUN3D |
 |---|---|---|---|---|---|---|---|
 | 816 | 526 | 2.7719e-3 | 2.7957e-3 | 2.6674e-3 | 2.9343e-3 | 2.9544e-3 | 2.7739e-3 |
-| 3 264 | 245 | 2.7214e-3 | 2.7284e-3 | 2.6950e-3 | 2.8800e-3 | 2.8844e-3 | 2.8226e-3 |
+| 3 264 | 244 | 2.7214e-3 | 2.7284e-3 | 2.6950e-3 | 2.8800e-3 | 2.8844e-3 | 2.8226e-3 |
 | 13 056 | 246 | 2.7088e-3 | 2.7112e-3 | 2.7022e-3 | 2.8653e-3 | 2.8662e-3 | 2.8400e-3 |
 | 52 224 | 339 | 2.7059e-3 | 2.7067e-3 | 2.7045e-3 | 2.8612e-3 | 2.8613e-3 | 2.8479e-3 |
-| 208 896 | 622 | 2.7053e-3 | 2.7056e-3 | 2.7054e-3 | 2.8599e-3 | 2.8599e-3 | 2.8525e-3 |
+| 208 896 | 623 | 2.7053e-3 | 2.7056e-3 | 2.7054e-3 | 2.8599e-3 | 2.8599e-3 | 2.8525e-3 |
 
 On every grid C_f and C_D are within 0.3 % of CFL3D's values on the same grid; on the finest, C_f is
 within 0.01 % of CFL3D and FUN3D and C_D equals CFL3D's to 4 digits. With the earlier simplified inflow
@@ -100,10 +108,10 @@ two-cell wall derivative, converged to a 1e-10 residual drop:
 
 | N cells | iterations | C_f(0.632) | CFL3D | FUN3D | C_f(0.75) | CFL3D | FUN3D | C_f(0.868) | CFL3D | FUN3D |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 3 520 | 214 | 5.2647e-3 | 5.3364e-3 | 4.9695e-3 | 5.7111e-3 | 5.7348e-3 | 5.6779e-3 | 2.6805e-3 | 2.7536e-3 | 3.1110e-3 |
-| 14 080 | 245 | 5.1701e-3 | 5.2153e-3 | 5.1715e-3 | 6.0455e-3 | 6.0531e-3 | 5.9986e-3 | 2.6595e-3 | 2.7025e-3 | 2.7786e-3 |
-| 56 320 | 386 | 5.1600e-3 | 5.1889e-3 | 5.1906e-3 | 6.1254e-3 | 6.1231e-3 | 6.1055e-3 | 2.6601e-3 | 2.6840e-3 | 2.6995e-3 |
-| 225 280 | 649 | 5.1618e-3 | 5.1853e-3 | 5.1885e-3 | 6.1479e-3 | 6.1422e-3 | 6.1398e-3 | 2.6628e-3 | 2.6787e-3 | 2.6852e-3 |
+| 3 520 | 202 | 5.2645e-3 | 5.3364e-3 | 4.9695e-3 | 5.7109e-3 | 5.7348e-3 | 5.6779e-3 | 2.6804e-3 | 2.7536e-3 | 3.1110e-3 |
+| 14 080 | 223 | 5.1701e-3 | 5.2153e-3 | 5.1715e-3 | 6.0455e-3 | 6.0531e-3 | 5.9986e-3 | 2.6595e-3 | 2.7025e-3 | 2.7786e-3 |
+| 56 320 | 388 | 5.1600e-3 | 5.1889e-3 | 5.1906e-3 | 6.1254e-3 | 6.1231e-3 | 6.1055e-3 | 2.6601e-3 | 2.6840e-3 | 2.6995e-3 |
+| 225 280 | 615 | 5.1618e-3 | 5.1853e-3 | 5.1885e-3 | 6.1479e-3 | 6.1422e-3 | 6.1398e-3 | 2.6628e-3 | 2.6787e-3 | 2.6852e-3 |
 
 TMR finest grid (901 120 cells): 5.185e-3, 6.149e-3, 2.678e-3. C_f(0.75) follows CFL3D on every grid
 (within 0.4 %; 0.1 % on 705×321). C_f(0.632) and C_f(0.868) converge to values about 0.45 % and 0.55 %
@@ -119,10 +127,10 @@ sides / (½ρU²·10); u over a_ref on the centreline (y = 0):
 
 | N cells | iterations | C_D | CFL3D | FUN3D | u(2.716) | CFL3D | FUN3D | u(29.25) | CFL3D | FUN3D | u(95.50) | CFL3D | FUN3D |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 280 | 247 | 7.334e-3 | 6.710e-3 | 5.609e-3 | 0.50223 | 0.50220 | 0.50057 | 0.40644 | 0.40750 | 0.39202 | 0.32659 | 0.32680 | 0.32070 |
-| 5 120 | 240 | 5.962e-3 | 6.011e-3 | 5.530e-3 | 0.50157 | 0.50165 | 0.50065 | 0.41310 | 0.41385 | 0.40487 | 0.32748 | 0.32765 | 0.32435 |
-| 20 480 | 264 | 5.756e-3 | 5.847e-3 | 5.545e-3 | 0.50116 | 0.50121 | 0.50052 | 0.41561 | 0.41602 | 0.41124 | 0.32758 | 0.32768 | 0.32593 |
-| 81 920 | 413 | 5.719e-3 | 5.791e-3 | 5.607e-3 | 0.50083 | 0.50081 | 0.50044 | 0.41665 | 0.41685 | 0.41455 | 0.32754 | 0.32759 | 0.32671 |
+| 1 280 | 244 | 7.341e-3 | 6.710e-3 | 5.609e-3 | 0.50225 | 0.50220 | 0.50057 | 0.40655 | 0.40750 | 0.39202 | 0.32666 | 0.32680 | 0.32070 |
+| 5 120 | 239 | 5.965e-3 | 6.011e-3 | 5.530e-3 | 0.50156 | 0.50165 | 0.50065 | 0.41312 | 0.41385 | 0.40487 | 0.32750 | 0.32765 | 0.32435 |
+| 20 480 | 263 | 5.757e-3 | 5.847e-3 | 5.545e-3 | 0.50116 | 0.50121 | 0.50052 | 0.41562 | 0.41602 | 0.41124 | 0.32759 | 0.32768 | 0.32593 |
+| 81 920 | 414 | 5.719e-3 | 5.791e-3 | 5.607e-3 | 0.50083 | 0.50081 | 0.50044 | 0.41665 | 0.41685 | 0.41455 | 0.32754 | 0.32759 | 0.32671 |
 
 TMR finest (327 680 cells): C_D 5.766e-3 (CFL3D) / 5.665e-3 (FUN3D); u 0.50060 / 0.50050, 0.41717 /
 0.41625, 0.32748 / 0.32712. The centreline velocities follow CFL3D on every grid (within 0.0011 a_ref,
@@ -138,10 +146,10 @@ at the same node count in the script output:
 
 | grid | cells | iterations | C_L | CFL3D | C_D | CFL3D | C_Dp | CFL3D | C_Dv | CFL3D | C_m | CFL3D |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| II.7 | 3 584 | 367 | 1.05426 | – | 0.02441 | – | 0.01903 | – | 0.00538 | – | 0.00282 | – |
-| II.6 | 14 336 | 355 | 1.08261 | 1.08291 | 0.014723 | 0.014992 | 0.008726 | 0.008877 | 0.005997 | 0.006116 | 0.00638 | 0.00619 |
-| II.5 | 57 344 | 420 | 1.08715 | 1.08735 | 0.012719 | 0.012828 | 0.006596 | 0.006646 | 0.006124 | 0.006183 | 0.00713 | 0.00705 |
-| II.4 | 229 376 | 803 | 1.08848 | 1.08850 | 0.012315 | 0.012362 | 0.006155 | 0.006172 | 0.006160 | 0.006190 | 0.00721 | 0.00719 |
+| II.7 | 3 584 | 356 | 1.05430 | – | 0.02439 | – | 0.01900 | – | 0.00539 | – | 0.00283 | – |
+| II.6 | 14 336 | 322 | 1.08261 | 1.08291 | 0.014725 | 0.014992 | 0.008728 | 0.008877 | 0.005997 | 0.006116 | 0.00638 | 0.00619 |
+| II.5 | 57 344 | 418 | 1.08715 | 1.08735 | 0.012719 | 0.012828 | 0.006596 | 0.006646 | 0.006124 | 0.006183 | 0.00713 | 0.00705 |
+| II.4 | 229 376 | 797 | 1.08848 | 1.08850 | 0.012315 | 0.012362 | 0.006155 | 0.006172 | 0.006160 | 0.006190 | 0.00721 | 0.00719 |
 
 TMR infinite-grid bounds (2nd-order turbulence advection): C_L 1.0909–1.0911, C_D 0.012270–0.012275,
 C_Dp 0.006060–0.006070, C_Dv 0.006205–0.006206, C_m 0.00676–0.00680. On II.4 C_L agrees with CFL3D on

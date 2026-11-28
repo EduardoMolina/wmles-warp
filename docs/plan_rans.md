@@ -23,7 +23,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R1 | Pseudo-time implicit core (mixed-precision defect correction, line relaxation) | done (laminar; branch `rans-r0`) |
 | R2 | Dissipative steady residual, then the SA model (negative-SA) | done (branch `rans-r2`) |
 | R3 | TMR verification: flat plate (2DZP), coflowing jet (2DCJ), bump (2DB), then NACA 0012 | in progress (branch `rans-r3`): TMR open BCs, unlimited κ-MUSCL; 2DZP, 2DB, 2DCJ, NACA 0012 α = 10° done (2DB ~0.5 % offsets open) |
-| R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels done, M2–M5 next |
+| R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels and M2 transfers done, M3–M5 next |
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | not started |
 | R6 | Dual-time stepping (URANS) | not started |
 | R7 | DDES / IDDES | not started |
@@ -468,11 +468,21 @@ increment below).
       - CRM L1 (22 blocks after patch splitting, general 1-to-1 orientations): 638 976 / 79 872 /
         9 984 / 1 248 / 288 cells. All 78 interfaces match on every level, volumes are positive,
         and level 1 is within 0.3 % of the fine volume.
-  - **M2. Transfers** (new `numerics/multigrid.py`).
-    - Restriction sums the 2^d child residuals in a fixed order (R is volume-integrated).
-    - The state is restricted volume-weighted (U, μ_t), then the coarse integrator fills
-      U → W and the BC ghosts.
-    - Prolongation is piecewise-constant injection; bi/trilinear is optional.
+  - **M2. Transfers (done, [numerics/multigrid.py](../src/wmles_wrap/numerics/multigrid.py),
+    `Transfer(fine, coarse)`).**
+    - `restrict` sums the child values in a fixed order (R is volume-integrated); `prolong_add`
+      adds the parent value to every child (piecewise-constant injection, the transpose of the
+      restriction). Both act on the interiors of padded vec5 arrays in the solve precision; the
+      caller exchanges ghosts. Bi/trilinear prolongation is not implemented.
+    - `restrict_state` volume-weights U and μ_t with the fine volumes (positivity is kept), then
+      the coarse integrator fills U → W and the BC and halo ghosts.
+    - Coarse levels have no turbulence model, so their μ_t ghosts follow what the fine operator
+      sees: 0 beyond walls, the first cell beyond other physical boundaries, the donor cell across
+      interfaces.
+    - Verified ([tests/test_multigrid.py](../tests/test_multigrid.py)): restriction against block
+      sums, totals and ⟨r, P e⟩ = ⟨Pᵀ r, e⟩ (two curvilinear blocks, periodic, full and
+      semi-coarsening); volume-weighted state and ghosts; the operator assembled on every coarse
+      level and a restricted FP32 vector are bitwise equal for 1 and 4 partitions.
   - **M3. Coarse operators.**
     - Each level is rediscretized with the existing `k_assemble`, at the same CFL, once per outer
       iteration. Rediscretizing gets the viscous scaling right, which plain agglomeration

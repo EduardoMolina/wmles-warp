@@ -1,17 +1,23 @@
-"""RANS stage R4, multigrid M1: geometric coarse levels (grid/coarsen.py, Solver.coarse_levels).
-Coarsening rules, aligned partition cuts, a coarsened TMR plate grid equal to the next coarser TMR
-file (and solving identically), partition independence of the coarse levels, and the CRM L1."""
+"""RANS stage R4, multigrid M1 and M2: geometric coarse levels (grid/coarsen.py, Solver.coarse_levels)
+and the transfers between them (numerics/multigrid.py). Coarsening rules, aligned partition cuts, a
+coarsened TMR plate grid equal to the next coarser TMR file (and solving identically), partition
+independence of the coarse levels, the CRM L1, and conservation, adjointness and partition
+independence of restriction and prolongation."""
 
 from pathlib import Path
 
 import numpy as np
 import pytest
+import warp as wp
 import yaml
 
+from helpers import _two_block_case
 from test_sa import _tmr_plate
 from wmles_wrap.config import ConfigError, config_from_dict
 from wmles_wrap.grid.coarsen import alignment, coarsen_subs, coarsening_plan
 from wmles_wrap.grid.partition import split_blocks
+from wmles_wrap.numerics.implicit import ImplicitSolver
+from wmles_wrap.numerics.multigrid import Transfer
 from wmles_wrap.solver import Solver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,3 +155,154 @@ def test_crm_wing_body_levels():
     lev = levels[2]
     lev.integrator.rhs(0.0, 0)
     assert all(np.isfinite(d.R.numpy()).all() for d in lev.integrator.data.values())
+
+
+# ---- M2: transfers -------------------------------------------------------------------------------
+
+
+def _mg_box(tmp_path, partitions, solve="float32"):
+    """Two curvilinear blocks (8 x 8 x 10 cells, one reoriented), walls and periodic interfaces;
+    the second coarse level semi-coarsens."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    s = _two_block_case(tmp_path, partitions, extra={
+        "sgs": {"model": "none"}, "wall_model": {"type": "none"}, "numerics": {"flux": "roe_muscl"},
+        "solver": {"mode": "rans"}, "rans": {"solve_precision": solve, "multigrid": {"levels": 2}}})
+    levels = [s, *s.coarse_levels()]
+    assert [sum(b.ncells for b in lev.subs) for lev in levels] == [1280, 160, 40]
+    return levels
+
+
+def _assemble_parent(lev, arrays):
+    """Per parent block, the interiors of padded sub-block arrays {sid: wp.array}."""
+    out = [None] * len(lev.parent_blocks)
+    for sb in lev.subs:
+        a = lev.interior(arrays[sb.id].numpy())
+        if out[sb.parent] is None:
+            out[sb.parent] = np.zeros(tuple(n - 1 for n in sb.parent_nn) + a.shape[3:], a.dtype)
+        lo, hi = sb.lo, sb.hi
+        out[sb.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = a
+    return out
+
+
+def _vectors(lev, parent, dtype):
+    """Padded vec5 sub-block arrays from per-parent-block interiors (zero ghosts)."""
+    g, out = lev.ng, {}
+    for sb in lev.subs:
+        a = np.zeros(sb.padded_shape_cells(g) + (5,))
+        lo, hi = sb.lo, sb.hi
+        a[g:-g, g:-g, g:-g] = parent[sb.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+        out[sb.id] = wp.array(a, dtype=dtype, device=sb.device)
+    return out
+
+
+def _random(lev, seed):
+    rng = np.random.default_rng(seed)
+    return [rng.standard_normal(tuple(n - 1 for n in x.shape[:3]) + (5,)) for x in lev.parent_blocks]
+
+
+def _block_sum(a, f):
+    """Sum of a (n0, n1, n2, ...) array over f0 x f1 x f2 groups of cells."""
+    n = a.shape[:3]
+    return a.reshape(n[0] // f[0], f[0], n[1] // f[1], f[1], n[2] // f[2], f[2], *a.shape[3:]).sum(axis=(1, 3, 5))
+
+
+def test_transfers_are_conservative_and_adjoint(tmp_path):
+    """Restriction is the sum over the children (so totals are kept), prolongation adds the parent
+    value to every child, and the two are transposes: <r, P e> = <P^T r, e>."""
+    levels = _mg_box(tmp_path, 3, solve="float64")
+    assert {f for lev in levels[:-1] for f in lev.mg_plan[0]} - {(2, 2, 2)}  # a semi-coarsened level
+    for fine, coarse in zip(levels[:-1], levels[1:]):
+        tr = Transfer(fine, coarse)
+        vec = tr.mp.solve.vec5
+        r, e, e0 = _random(fine, 1), _random(coarse, 2), _random(fine, 3)
+        rc = _vectors(coarse, [np.zeros_like(a) for a in e], vec)
+        tr.restrict(_vectors(fine, r, vec), rc)
+        Rr = _assemble_parent(coarse, rc)
+        for a, b, f in zip(Rr, r, fine.mg_plan[0]):
+            np.testing.assert_allclose(a, _block_sum(b, f), rtol=0, atol=1e-13)
+        np.testing.assert_allclose(sum(a.sum(axis=(0, 1, 2)) for a in Rr), sum(a.sum(axis=(0, 1, 2)) for a in r),
+                                   rtol=0, atol=1e-11)
+
+        ef = _vectors(fine, e0, vec)
+        tr.prolong_add(_vectors(coarse, e, vec), ef)
+        Pe = [a - b for a, b in zip(_assemble_parent(fine, ef), e0)]
+        for a, b, f in zip(Pe, e, fine.mg_plan[0]):
+            expect = b.repeat(f[0], axis=0).repeat(f[1], axis=1).repeat(f[2], axis=2)
+            np.testing.assert_allclose(a, expect, rtol=0, atol=1e-13)
+        lhs = sum(np.vdot(a, b) for a, b in zip(r, Pe))
+        rhs = sum(np.vdot(a, b) for a, b in zip(Rr, e))
+        assert abs(lhs - rhs) <= 1e-12 * sum(np.abs(a * b).sum() for a, b in zip(Rr, e))
+
+
+def _set_fine_state(s):
+    """A non-uniform state (with positive mu_t) that only depends on the position."""
+
+    def field(xc):
+        x, y, z = xc[..., 0], xc[..., 1], xc[..., 2]
+        W = np.zeros(xc.shape[:-1] + (5,))
+        W[..., 0] = 1.0 + 0.1 * np.sin(np.pi * x) * np.cos(2 * np.pi * z) + 0.05 * y
+        W[..., 1] = 1.0 + 0.2 * np.cos(np.pi * x + 3.0 * y)
+        W[..., 2] = 0.1 * np.sin(2 * np.pi * z + y)
+        W[..., 3] = 0.05 * np.cos(np.pi * x)
+        W[..., 4] = 1.0 / (1.4 * 0.3**2) * (1.0 + 0.02 * np.sin(np.pi * x + 2.0 * y))
+        return W
+
+    s.set_primitive_field(field)
+    for sb in s.subs:
+        xc = s.metrics[sb.id].xc.numpy()
+        mut = 1e-3 * (1.5 + np.sin(np.pi * xc[..., 0]) * np.cos(4.0 * xc[..., 1]))
+        s.integrator.data[sb.id].mut.assign(mut)
+
+
+def test_restricted_state_is_volume_weighted_with_ghosts(tmp_path):
+    """Coarse U and mu_t are the volume-weighted children (V U summed over them is kept), on every
+    level; mu_t ghosts are zero beyond walls and filled across interfaces."""
+    levels = _mg_box(tmp_path, 3)
+    _set_fine_state(levels[0])
+    for fine, coarse in zip(levels[:-1], levels[1:]):
+        Transfer(fine, coarse).restrict_state()
+        V = _assemble_parent(fine, {i: m.vol for i, m in fine.metrics.items()})
+        for get in (lambda s: s.U, lambda s: {i: d.mut for i, d in s.integrator.data.items()}):
+            qf, qc = _assemble_parent(fine, get(fine)), _assemble_parent(coarse, get(coarse))
+            for v, a, c, f in zip(V, qf, qc, fine.mg_plan[0]):
+                v = v.reshape(v.shape + (1,) * (a.ndim - 3))
+                np.testing.assert_allclose(c, _block_sum(v * a, f) / _block_sum(v, f), rtol=1e-13)
+        g = coarse.ng
+        for d in coarse.integrator.data.values():
+            sb, mut, rho = d.sub, d.mut.numpy(), d.W.numpy()[..., 0]
+            for face in range(6):
+                ax, side = face // 2, face % 2
+                idx = [slice(g, -g)] * 3
+                idx[ax] = g - 1 if side == 0 else g + sb.nc[ax]  # first ghost layer
+                wall = face in sb.face_bc and sb.face_bc[face].type == "wall"
+                assert np.all(mut[tuple(idx)] == 0) if wall else np.all(mut[tuple(idx)] > 0)
+                assert np.all(rho[tuple(idx)] > 0)
+
+
+def test_coarse_operators_and_restriction_are_partition_independent(tmp_path):
+    """After the state restriction, the operator assembled on every coarse level (it reads the W and
+    mu_t ghosts) and a restricted float32 vector are bitwise the same for 1 and 4 partitions."""
+    runs = []
+    for parts in (1, 4):
+        levels = _mg_box(tmp_path / f"p{parts}", parts)
+        _set_fine_state(levels[0])
+        out = []
+        for fine, coarse in zip(levels[:-1], levels[1:]):
+            tr = Transfer(fine, coarse)
+            tr.restrict_state()
+            imp = ImplicitSolver(coarse)
+            imp.assemble(100.0)
+            for name in ("D", "Lo", "Up", "dts"):
+                arrays = _assemble_parent(coarse, {i: getattr(L, name) for i, L in imp.lines.items()})
+                assert all(np.isfinite(a).all() for a in arrays)
+                out += arrays
+            vec = tr.mp.solve.vec5
+            rc = _vectors(coarse, _random(coarse, 0), vec)
+            tr.restrict(_vectors(fine, _random(fine, 4), vec), rc)
+            out += _assemble_parent(coarse, rc)
+        if parts > 1:
+            assert len(levels[0].subs) == 4
+        runs.append(out)
+    assert len(runs[0]) == len(runs[1])
+    for a, b in zip(*runs):
+        assert np.array_equal(a, b)

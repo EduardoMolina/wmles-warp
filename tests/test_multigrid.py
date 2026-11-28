@@ -1,8 +1,9 @@
-"""RANS stage R4, multigrid M1 and M2: geometric coarse levels (grid/coarsen.py, Solver.coarse_levels)
-and the transfers between them (numerics/multigrid.py). Coarsening rules, aligned partition cuts, a
+"""RANS stage R4, multigrid M1-M3: geometric coarse levels (grid/coarsen.py, Solver.coarse_levels),
+the transfers between them and the coarse operators (numerics/multigrid.py). Coarsening rules, aligned partition cuts, a
 coarsened TMR plate grid equal to the next coarser TMR file (and solving identically), partition
-independence of the coarse levels, the CRM L1, and conservation, adjointness and partition
-independence of restriction and prolongation."""
+independence of the coarse levels, the CRM L1, conservation, adjointness and partition
+independence of restriction and prolongation, and coarse operators equal to those of the coarse
+grid that line relaxation can solve."""
 
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from wmles_wrap.config import ConfigError, config_from_dict
 from wmles_wrap.grid.coarsen import alignment, coarsen_subs, coarsening_plan
 from wmles_wrap.grid.partition import split_blocks
 from wmles_wrap.numerics.implicit import ImplicitSolver
-from wmles_wrap.numerics.multigrid import Transfer
+from wmles_wrap.numerics.multigrid import Multigrid, Transfer
 from wmles_wrap.solver import Solver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -280,18 +281,17 @@ def test_restricted_state_is_volume_weighted_with_ghosts(tmp_path):
 
 
 def test_coarse_operators_and_restriction_are_partition_independent(tmp_path):
-    """After the state restriction, the operator assembled on every coarse level (it reads the W and
-    mu_t ghosts) and a restricted float32 vector are bitwise the same for 1 and 4 partitions."""
+    """The operator assembled on every coarse level (it reads the restricted W and mu_t ghosts) and a
+    restricted float32 vector are bitwise the same for 1 and 4 partitions."""
     runs = []
     for parts in (1, 4):
         levels = _mg_box(tmp_path / f"p{parts}", parts)
         _set_fine_state(levels[0])
         out = []
-        for fine, coarse in zip(levels[:-1], levels[1:]):
-            tr = Transfer(fine, coarse)
-            tr.restrict_state()
-            imp = ImplicitSolver(coarse)
-            imp.assemble(100.0)
+        mg = Multigrid(ImplicitSolver(levels[0]))
+        mg.assemble(100.0)
+        for tr, imp in zip(mg.transfers, mg.operators[1:]):
+            fine, coarse = tr.fine, tr.coarse
             for name in ("D", "Lo", "Up", "dts"):
                 arrays = _assemble_parent(coarse, {i: getattr(L, name) for i, L in imp.lines.items()})
                 assert all(np.isfinite(a).all() for a in arrays)
@@ -306,3 +306,83 @@ def test_coarse_operators_and_restriction_are_partition_independent(tmp_path):
     assert len(runs[0]) == len(runs[1])
     for a, b in zip(*runs):
         assert np.array_equal(a, b)
+
+
+# ---- M3: coarse operators ------------------------------------------------------------------------
+
+
+def test_coarse_operator_is_the_operator_of_the_coarse_grid(tmp_path):
+    """Nested TMR plate: with the fine state piecewise constant over the coarse cells, the first
+    coarse operator equals the operator of a solver on the 35x25 file at that state, with the same
+    CFL (so V/dtau is that of the coarse spectral radius)."""
+    rans = {"solve_precision": "float64"}
+    ref = _tmr_plate(tmp_path / "c", PLATE_35, 1e5, "none", rans=rans)
+    fine = _tmr_plate(tmp_path / "f", PLATE_69, 1e5, "none", rans={**rans, "multigrid": {"levels": 1}})
+
+    def field(xc):
+        x, z = xc[..., 0], xc[..., 2]
+        W = np.zeros(xc.shape[:-1] + (5,))
+        W[..., 0] = 1.0 + 0.05 * np.sin(3.0 * x) * np.cos(4.0 * z)
+        W[..., 1] = 1.0 + 0.1 * np.cos(2.0 * x + 30.0 * z)
+        W[..., 3] = 0.02 * np.sin(5.0 * x)
+        W[..., 4] = 1.0 / (1.4 * 0.2**2) * (1.0 + 0.01 * np.cos(x))
+        return W
+
+    ref.set_primitive_field(field)
+    fine.load_parent_states([a.repeat(f[0], axis=0).repeat(f[1], axis=1).repeat(f[2], axis=2)
+                             for a, f in zip(ref.parent_states(), fine.mg_plan[0])])
+    mg = Multigrid(ImplicitSolver(fine))
+    mg.assemble(50.0)
+    ref.integrator.rhs(0.0, 0)
+    expect = ImplicitSolver(ref)
+    expect.assemble(50.0)
+    coarse = mg.operators[1]
+    for name in ("D", "Lo", "Up", "dts"):
+        a = _assemble_parent(coarse.s, {i: getattr(L, name) for i, L in coarse.lines.items()})
+        b = _assemble_parent(ref, {i: getattr(L, name) for i, L in expect.lines.items()})
+        for x, y in zip(a, b):
+            np.testing.assert_allclose(x, y, rtol=0, atol=1e-11 * np.abs(y).max())
+
+
+def _linear_residual(op):
+    """||rhs - A dq|| / ||rhs|| of an assembled operator (2-norm over interiors)."""
+    s, ng = op.s, op.s.ng
+    num = den = 0.0
+    for sid, d in op.I.data.items():
+        L, m = op.lines[sid], s.metrics[sid]
+        y = wp.zeros_like(L.dq)
+        wp.launch(op.k_apply, dim=d.sub.nc,
+                  inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, op.I.params,
+                          op.jc, L.D, L.Lo, L.Up, L.dq], outputs=[y], device=d.sub.device)
+        b = s.interior(L.rhs.numpy()).astype(np.float64)
+        num += float(((b - s.interior(y.numpy())) ** 2).sum())
+        den += float((b**2).sum())
+    return np.sqrt(num / den)
+
+
+def test_coarse_operators_relax_on_the_restricted_residual(tmp_path):
+    """On a developing SA plate, line relaxation solves every level's operator for the restricted
+    fine residual (no indefinite coarse blocks), and coarse levels carry neither residual arrays nor
+    a Krylov workspace."""
+    s = _tmr_plate(tmp_path, PLATE_69, 5e6, "sa", partitions=3,
+                   rans={"linear_solver": "fgmres", "max_iterations": 15, "multigrid": {"levels": 3}})
+    s.run_steady()
+    s.integrator.rhs(0.0, 0)
+    imp = s.implicit
+    mg = Multigrid(imp)
+    for cfl in (10.0, 1000.0):
+        imp.assemble(cfl)
+        mg.assemble(cfl)
+        assert len(mg.operators) == 4
+        for tr, op in zip(mg.transfers, mg.operators[1:]):
+            above = mg.operators[op.s.level - 1]
+            tr.restrict({i: L.rhs for i, L in above.lines.items()}, {i: L.rhs for i, L in op.lines.items()})
+            assert op.s.turbulence is None and op.krylov is None
+            assert all(d.R is None and d.GU is None and d.F is None for d in op.I.data.values())
+            assert max(float(d.mut.numpy().max()) for d in op.I.data.values()) > 0
+        for op in mg.operators:
+            for L in op.lines.values():
+                L.dq.zero_()
+                L.dq2.zero_()
+            op.relax(40)
+            assert _linear_residual(op) < 0.5, (cfl, op.s.level, _linear_residual(op))

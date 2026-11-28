@@ -734,7 +734,9 @@ class _Lines:
 class ImplicitSolver:
     """Outer pseudo-time iterations for ``solver.mode: rans`` (see module docstring)."""
 
-    def __init__(self, solver):
+    def __init__(self, solver, krylov: bool = True):
+        """``krylov``: build the FGMRES workspace if rans.linear_solver asks for it (False for the
+        coarse multigrid levels, which only assemble and relax)."""
         self.s = solver
         self.cfg = solver.cfg.rans
         self.mp = get_mixed(solver.prec.name, self.cfg.solve_precision)
@@ -770,7 +772,7 @@ class ImplicitSolver:
         rho, u, v, w, pr = (float(x) for x in st)
         self.ref = np.array([rho, rho, rho, rho, pr / (solver.gas.gamma - 1.0) + 0.5 * rho * (u * u + v * v + w * w)])
         self.krylov = None
-        if self.cfg.linear_solver == "fgmres":
+        if krylov and self.cfg.linear_solver == "fgmres":
             from .krylov import FGMRES
 
             self.krylov = FGMRES(self)
@@ -792,6 +794,14 @@ class ImplicitSolver:
 
     def assemble(self, cfl: float) -> None:
         """Jacobian blocks and rhs = R from the primitives/residual of the last ``Integrator.rhs``."""
+        self.assemble_operator(cfl)
+        for sid, d in self.I.data.items():
+            wp.launch(self.k_rhs, dim=d.sub.nc, inputs=[d.R, self.s.ng], outputs=[self.lines[sid].rhs],
+                      device=d.sub.device)
+
+    def assemble_operator(self, cfl: float) -> None:
+        """The blocks D, Lo, Up and V/dtau from the current W and mu_t (with ghosts); zeroes the
+        correction and leaves the right-hand side alone."""
         s, ng, P = self.s, self.s.ng, self.I.params
         sc = self.mp.solve.scalar
         for sid, d in self.I.data.items():
@@ -800,7 +810,6 @@ class ImplicitSolver:
                       inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, sc(cfl), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, P,
                               self.jc],
                       outputs=[L.D, L.Lo, L.Up, L.dts], device=dev)
-            wp.launch(self.k_rhs, dim=d.sub.nc, inputs=[d.R, ng], outputs=[L.rhs], device=dev)
             L.dq.zero_()
             L.dq2.zero_()
 

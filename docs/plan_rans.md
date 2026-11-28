@@ -23,7 +23,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R1 | Pseudo-time implicit core (mixed-precision defect correction, line relaxation) | done (laminar; branch `rans-r0`) |
 | R2 | Dissipative steady residual, then the SA model (negative-SA) | done (branch `rans-r2`) |
 | R3 | TMR verification: flat plate (2DZP), coflowing jet (2DCJ), bump (2DB), then NACA 0012 | in progress (branch `rans-r3`): TMR open BCs, unlimited κ-MUSCL; 2DZP, 2DB, 2DCJ, NACA 0012 α = 10° done (2DB ~0.5 % offsets open) |
-| R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels and M2 transfers done, M3–M5 next |
+| R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels, M2 transfers and M3 coarse operators done, M4 (V-cycle) and M5 next |
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | not started |
 | R6 | Dual-time stepping (URANS) | not started |
 | R7 | DDES / IDDES | not started |
@@ -483,11 +483,30 @@ increment below).
       sums, totals and ⟨r, P e⟩ = ⟨Pᵀ r, e⟩ (two curvilinear blocks, periodic, full and
       semi-coarsening); volume-weighted state and ghosts; the operator assembled on every coarse
       level and a restricted FP32 vector are bitwise equal for 1 and 4 partitions.
-  - **M3. Coarse operators.**
-    - Each level is rediscretized with the existing `k_assemble`, at the same CFL, once per outer
-      iteration. Rediscretizing gets the viscous scaling right, which plain agglomeration
-      under-scales.
-    - V/Δτ comes from the coarse spectral radius.
+  - **M3. Coarse operators (done, `Multigrid` in
+    [numerics/multigrid.py](../src/wmles_wrap/numerics/multigrid.py)).**
+    - `Multigrid(fine_implicit_solver)` holds one `ImplicitSolver` per level and the transfers.
+      `assemble(cfl)` restricts the state level by level and rediscretizes each level with the
+      existing `k_assemble` (`ImplicitSolver.assemble_operator`) at the same CFL; V/Δτ comes from
+      the coarse spectral radius. Rediscretizing gets the viscous scaling right, which plain
+      agglomeration under-scales. The coarse right-hand sides are left for the cycle.
+    - Not yet called by `iterate()`: M4 adds the option that uses it, once per outer iteration
+      (and again with each CFL back-off).
+    - Coarse levels have no Krylov workspace, and the integrator allocates its residual and
+      time-step arrays on them only if a residual is evaluated (43 B per fine cell saved on L1,
+      FP64).
+    - Verified: with a fine state constant over the coarse cells, the coarse operator of 2DZP 69×49
+      equals that of a solver on the 35×25 file; line relaxation solves every level's operator for
+      the restricted residual on an SA plate (3 levels) and on CRM L1 (4 levels, CFL 5 and 200, to
+      the FP32 floor in 160 sweeps), so no indefinite coarse blocks appeared. Coarse assembly costs
+      ~20 % of the fine assembly on L1 (CPU).
+    - For M4: at high CFL a few sweeps do not reduce the linear residual (plate, CFL 1000, coarsest
+      level: 1.5 × |rhs| after 10 sweeps, 0.19 after 40), so the sweep counts and the coarsest
+      level need tuning.
+    - Memory: the coarse levels take 237 B per fine cell on CRM L1 (FP64 residual; 201 B FP32), not
+      the 60–80 B assumed in R5. L1's blocks are small, so ghost layers dominate the padded coarse
+      arrays; with large blocks it tends to ~100 B (1/7 of ~680 B per cell, of which the line
+      solver's D, L, U and Thomas G are 400 B). Unpadded line blocks are the obvious saving.
   - **M4. V-cycle.**
     - ν₁ fine line sweeps, then the linear residual with `k_apply`, then restrict and recurse.
       The coarsest level runs many sweeps. Then prolong and run ν₂ sweeps.
@@ -547,8 +566,9 @@ increment below).
   - FP64 Q, R, W and gradients: about 260 B.
   - FP32 L/D/U line blocks: 300 B.
   - δQ, RHS, metrics and SA: about 150 B.
-  - Multigrid coarse levels (R4): in 3D about +1/7 of the line blocks, W, metrics and δQ/RHS,
-    roughly 60–80 B.
+  - Multigrid coarse levels (R4): in 3D about +1/7 of the line blocks (with the Thomas G), U, W,
+    metrics and δQ/RHS, roughly 100 B with large blocks; more with small blocks (237 B on CRM L1,
+    see R4 M3).
   - One L40S holds the DPW fine grid; 8×L40S hold the extra-fine and ultra-fine grids.
 - **Grids:** downloaded by the user from the DPW site into `cases/crm/` (git-ignored).
 

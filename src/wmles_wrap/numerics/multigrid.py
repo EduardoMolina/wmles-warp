@@ -1,4 +1,5 @@
-"""Transfers of the geometric linear multigrid preconditioner (docs/plan_rans.md, R4 M2).
+"""Transfers and coarse operators of the geometric linear multigrid preconditioner
+(docs/plan_rans.md, R4 M2 and M3).
 
 Between a level and the next coarser one (``Solver.coarse_levels``; grid/coarsen.py) every coarse
 cell is the union of the f0 x f1 x f2 fine cells (f = 1 or 2 per axis, per parent block) of the same
@@ -13,6 +14,11 @@ sub-block, on the same device, so no transfer crosses a sub-block or a device.
   then the coarse integrator fills U -> W and the BC and halo ghosts. Coarse levels have no
   turbulence model: their mu_t ghosts are 0 beyond walls, the first cell beyond other physical
   boundaries, and the donor cell across interfaces.
+
+**Coarse operators** (``Multigrid.assemble``): every level is rediscretized, i.e. the first-order
+operator of ``numerics/implicit.py`` is assembled on the coarse grid from the restricted state, with
+the coarse metrics, at the same CFL (V/dtau from the coarse spectral radius). Rediscretization gets
+the viscous scaling with the cell size right, which agglomerating the fine blocks would not.
 
 The vectors (residuals, corrections) are padded vec5 arrays per sub-block in the solve precision, as
 the implicit solver's ``rhs`` and ``dq``; only their interior cells are read and written, and the
@@ -142,3 +148,23 @@ class Transfer:
                 wp.launch(self.k_mut_ghost, dim=b.dims, inputs=[d.mut, b.axis, b.side, ng, d.sub.nc[b.axis], wall],
                           device=d.sub.device)
         c.halo.exchange(mut, stages=(1, 2))
+
+
+class Multigrid:
+    """The levels of the preconditioner below a fine ``ImplicitSolver``: one ``ImplicitSolver`` per
+    level (``operators``, the fine one first) and the ``Transfer`` from each level to the next."""
+
+    def __init__(self, fine):
+        from .implicit import ImplicitSolver
+
+        solvers = [fine.s, *fine.s.coarse_levels()]
+        self.operators = [fine, *(ImplicitSolver(c, krylov=False) for c in solvers[1:])]
+        self.transfers = [Transfer(a, b) for a, b in zip(solvers[:-1], solvers[1:])]
+
+    def assemble(self, cfl: float) -> None:
+        """Coarse states and operators at ``cfl`` from the fine U and the mu_t of the last
+        ``Integrator.rhs``, finest first. The fine operator is the caller's (``assemble``); the
+        coarse right-hand sides are set by the cycle."""
+        for tr, op in zip(self.transfers, self.operators[1:]):
+            tr.restrict_state()
+            op.assemble_operator(cfl)

@@ -117,15 +117,16 @@ class _Dirichlet:
 class _SubData:
     sub: SubBlock
     W: wp.array
-    U0: wp.array
-    R: wp.array
-    GU: wp.array
-    GT: wp.array
-    th: wp.array
     mut: wp.array
-    F: list
     src: wp.array
     xc_interior: np.ndarray
+    # residual and time-step arrays (Integrator._alloc_rhs)
+    U0: wp.array | None = None
+    R: wp.array | None = None
+    GU: wp.array | None = None
+    GT: wp.array | None = None
+    th: wp.array | None = None
+    F: list | None = None
     bcs: list = field(default_factory=list)
     nodiss: list = field(default_factory=list)  # per axis (lo, hi)
     dirichlet: list = field(default_factory=list)
@@ -212,22 +213,11 @@ class Integrator:
         pad = sb.padded_shape_cells(ng)
         nc = sb.nc
         z = lambda shape, dt: wp.zeros(shape, dtype=dt, device=dev)  # noqa: E731
-        F = [
-            z((nc[0] + 1, nc[1], nc[2]), prec.vec5),
-            z((nc[0], nc[1] + 1, nc[2]), prec.vec5),
-            z((nc[0], nc[1], nc[2] + 1), prec.vec5),
-        ]
         xc = self.s.metrics[sb.id].xc.numpy().astype(np.float64)
         d = _SubData(
             sub=sb,
             W=z(pad, prec.vec5),
-            U0=z(pad, prec.vec5),
-            R=z(nc, prec.vec5),
-            GU=z(pad, self.K["mat33"]),
-            GT=z(pad, prec.vec3),
-            th=z(pad, prec.scalar),
             mut=z(pad, prec.scalar),
-            F=F,
             src=z((1, 1, 1), prec.vec5),
             xc_interior=xc[ng:-ng, ng:-ng, ng:-ng],
         )
@@ -259,7 +249,28 @@ class Integrator:
                 )
         # apply BCs in a fixed axis order for reproducible edge/corner values
         d.bcs.sort(key=lambda b: (b.axis, b.side))
+        # multigrid coarse levels only need W and mu_t (their operator); allocate the rest on first use
+        if self.s.level == 0:
+            self._alloc_rhs(d)
         return d
+
+    def _alloc_rhs(self, d: _SubData) -> None:
+        """Arrays of the residual and the time step, if not there yet."""
+        if d.R is not None:
+            return
+        prec, nc = self.prec, d.sub.nc
+        pad = d.sub.padded_shape_cells(self.ng)
+        z = lambda shape, dt: wp.zeros(shape, dtype=dt, device=d.sub.device)  # noqa: E731
+        d.U0 = z(pad, prec.vec5)
+        d.R = z(nc, prec.vec5)
+        d.GU = z(pad, self.K["mat33"])
+        d.GT = z(pad, prec.vec3)
+        d.th = z(pad, prec.scalar)
+        d.F = [
+            z((nc[0] + 1, nc[1], nc[2]), prec.vec5),
+            z((nc[0], nc[1] + 1, nc[2]), prec.vec5),
+            z((nc[0], nc[1], nc[2] + 1), prec.vec5),
+        ]
 
     # ---- RHS ------------------------------------------------------------------------------
     def update_primitives(self) -> None:
@@ -305,6 +316,7 @@ class Integrator:
             turb.fill_ghosts()
         force = self.prec.vec3(*self.force)
         for sid, d in self.data.items():
+            self._alloc_rhs(d)
             m = self.s.metrics[sid]
             dev = d.sub.device
             pad = d.sub.padded_shape_cells(ng)
@@ -383,6 +395,7 @@ class Integrator:
     def step(self, dt: float, t: float) -> None:
         K, ng, U = self.K, self.ng, self.s.U
         for sid, d in self.data.items():
+            self._alloc_rhs(d)
             wp.copy(d.U0, U[sid])
         for stage, (ca, cb, c) in enumerate(SSPRK3):
             self.rhs(t + c * dt, stage)

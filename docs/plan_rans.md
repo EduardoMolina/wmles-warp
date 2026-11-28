@@ -23,7 +23,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R1 | Pseudo-time implicit core (mixed-precision defect correction, line relaxation) | done (laminar; branch `rans-r0`) |
 | R2 | Dissipative steady residual, then the SA model (negative-SA) | done (branch `rans-r2`) |
 | R3 | TMR verification: flat plate (2DZP), coflowing jet (2DCJ), bump (2DB), then NACA 0012 | in progress (branch `rans-r3`): TMR open BCs, unlimited κ-MUSCL; 2DZP, 2DB, 2DCJ, NACA 0012 α = 10° done (2DB ~0.5 % offsets open) |
-| R4 | Acceleration: FGMRES and/or FAS multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov; multigrid open |
+| R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels done, M2–M5 next |
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | not started |
 | R6 | Dual-time stepping (URANS) | not started |
 | R7 | DDES / IDDES | not started |
@@ -327,7 +327,58 @@ against h = 1/√N.
 
 - FGMRES with the line Gauss–Seidel preconditioner. The outer residual is FP64; the Krylov
   vectors are FP32 with a small restart length, to fit 24 GB.
-- And/or geometric FAS multigrid on the structured blocks.
+- Then a geometric, linear (correction-scheme) multigrid as the preconditioner (decision below).
+
+**Decision: geometric linear multigrid, not AMG; FAS deferred** (revisited after the first
+increment below).
+- *Why multigrid at all.* With relax, the iteration count roughly doubles each time the grid is
+  refined by 2 in each direction:
+
+  | Case | Cells | Iterations |
+  |---|---|---|
+  | 2DZP | 13k → 52k → 209k | 246 → 339 → 622 |
+  | 2DB | 14k → 56k → 225k | 245 → 386 → 649 |
+  | 2DCJ | 20k → 82k | 264 → 413 |
+  | NACA 0012 | II.5 → II.4 | 420 → 803 |
+
+  JFNK grows as well (2DZP 79 → 89 → 126).
+- *Cause.* The line solves remove the wall-normal stiffness. Smooth error along the other
+  directions then moves only by pseudo-time convection and Gauss–Seidel coupling, which costs
+  O(N^(1/d)) iterations. The 2DB duct mode, the 2DB top-plane tail and the GMRES(10) stagnation
+  are the same weakness. On DPW grids (10× or more the TMR cell counts, 3D) that means thousands
+  of iterations. Only a coarse-grid correction fixes this scaling. Lines in a second direction
+  would help the local 2DB anisotropy, but not the growth with grid size.
+- *Why geometric.* All grids coarsen by 2 cleanly after patch splitting. Minimum power-of-two
+  levels of the split blocks:
+
+  | Case | Levels |
+  |---|---|
+  | 2DZP | 1 (35×25) to 4 (273×193) |
+  | 2DB | 3 to 5 |
+  | 2DCJ | 3 to 6 |
+  | NACA 0012 | 3 (II.7) to 7 (II.3) |
+  | CRM L1 (22 blocks, e.g. 16×32×48) | 4 |
+
+  These grids were built for CFL3D/OVERFLOW multigrid. One-cell-thick axes are not coarsened
+  (semi-coarsening). A coarse level is just another structured multiblock grid (every other
+  node), so the whole pipeline is reused: geometric connectivity, padded nodes, BCs, FP64 metrics,
+  halos, and the `ImplicitSolver` assembly, line solves and ghost linearizations.
+- *Why not AMG.*
+  - It needs an assembled matrix. JFNK has none, and the line solver stores only the line
+    blocks. A full first-order 7-point 5×5 FP32 Jacobian is ~700 B/cell, the whole R5 budget.
+  - Its setup is repeated whenever the Jacobian changes.
+  - Coupled block AMG on single-process multi-GPU Warp means an external library (AMGX) or a
+    large new component.
+  - Algebraic aggregation breaks bitwise partition independence. Geometric coarsening keeps it
+    if the coarse partition is derived from the fine one.
+- *Why linear rather than FAS.*
+  - It plugs into the existing solvers: as the preconditioner of FGMRES/JFNK (flexible, so cycle
+    variations are allowed), and in place of `relax()` in defect correction.
+  - It is linear, so the R9 adjoint can transpose it (restriction ↔ prolongation, transposed line
+    solves). FAS on the nonlinear residual has no clean transpose.
+  - It needs no coarse-grid SA residual, the usual fragility of FAS RANS codes, and no
+    second-order residual or wall distance per level.
+  - FAS stays an option for start-up robustness only, if measurements call for it.
 
 **Done (first increment, [numerics/krylov.py](../src/wmles_wrap/numerics/krylov.py)):**
 `rans.linear_solver: fgmres` (default `relax` = the R1–R3 defect correction).
@@ -370,8 +421,59 @@ against h = 1/√N.
 
 **Next:**
 - GPU timing on g6e: the per-line sweeps parallelize worse than the residual, so the balance differs.
-- A preconditioner that couples across the lines: a coarse-grid (agglomeration/FAS) correction, or
-  lines in a second direction. This is what both relax and FGMRES lack on 2DB.
+- **Geometric linear multigrid preconditioner** (the decision above). It gives the coupling across
+  the lines that both relax and FGMRES lack on 2DB.
+  - **M1. Coarse grids (done, [grid/coarsen.py](../src/wmles_wrap/grid/coarsen.py)).**
+    - `rans.multigrid: {levels, min_cells}`. A coarse level keeps every other node of each split
+      parent block along the axes it halves.
+    - An axis is halved when its cell count is even and the half keeps
+      max(`min_cells`, ghost layers) cells. One-cell-thick axes are never halved. The decision
+      depends only on the count, so blocks that share a face halve its tangential axes alike,
+      and the coarse interfaces are found geometrically like the fine ones.
+    - This is per-block semi-coarsening, not a global level count. Coarsening stops when a level
+      would remove less than a third of the cells.
+    - `Solver(cfg, coarse_of=finer)` builds a level through setup steps 2–7 from the coarsened
+      grid, with no turbulence model. `Solver.coarse_levels()` builds the hierarchy on first use.
+    - With `levels > 0` the `split_blocks` cuts are multiples of the accumulated factor
+      (`align`). The unaligned split is unchanged. Coarse sub-blocks are then the fine ones with
+      halved ranges, on the same devices, and they keep the fine line axes, so lines stay whole.
+    - Verified ([tests/test_multigrid.py](../tests/test_multigrid.py)):
+      - The first coarse level of 2DZP 69×49 equals the 35×25 TMR file bit for bit (nodes,
+        interfaces, labels, volumes), and its 25 implicit iterations reproduce those of a solver
+        read from that file.
+      - Coarse-level residuals of a non-uniform state are bitwise equal for 1 and 4 partitions.
+      - CRM L1 (22 blocks after patch splitting, general 1-to-1 orientations): 638 976 / 79 872 /
+        9 984 / 1 248 / 288 cells. All 78 interfaces match on every level, volumes are positive,
+        and level 1 is within 0.3 % of the fine volume.
+  - **M2. Transfers** (new `numerics/multigrid.py`).
+    - Restriction sums the 2^d child residuals in a fixed order (R is volume-integrated).
+    - The state is restricted volume-weighted (U, μ_t), then the coarse integrator fills
+      U → W and the BC ghosts.
+    - Prolongation is piecewise-constant injection; bi/trilinear is optional.
+  - **M3. Coarse operators.**
+    - Each level is rediscretized with the existing `k_assemble`, at the same CFL, once per outer
+      iteration. Rediscretizing gets the viscous scaling right, which plain agglomeration
+      under-scales.
+    - V/Δτ comes from the coarse spectral radius.
+  - **M4. V-cycle.**
+    - ν₁ fine line sweeps, then the linear residual with `k_apply`, then restrict and recurse.
+      The coarsest level runs many sweeps. Then prolong and run ν₂ sweeps.
+    - Options: `rans.preconditioner: lines | multigrid` (for `FGMRES.precondition`) and
+      `rans.linear_solver: multigrid` (in place of `relax()`).
+    - With SA the preconditioner stays block diagonal: mean flow MG, and fine-level ν̃ line
+      solves. Scalar MG for ν̃ only if ν̃ limits convergence.
+    - `rans.multigrid` config: levels, ν₁/ν₂, coarsest sweeps, V/W cycle.
+  - **M5. Measurements.**
+    - Iterations and CPU time vs grid level on 2DZP, 2DB and NACA 0012, for relax, JFNK + lines
+      and JFNK + MG.
+    - Target: close to grid-independent iteration counts (≤ ~1.3× per refinement), and no GMRES(10)
+      stagnation on 2DB 89×41.
+    - Then GPU timing, where the coarse levels are small and the depth may need a cap.
+  - **Tests.**
+    - Transfer conservation and the adjointness ⟨r, P e⟩ = ⟨Pᵀ r, e⟩.
+    - A coarsened 2DZP 69×49 equals the 35×25 file.
+    - Bitwise partition independence of the V-cycle and of a JFNK + MG run.
+    - The same converged C_f/C_D as relax.
 - Switch from relax to JFNK at a residual drop (relax is cheap and robust early; JFNK pays off
   in the final phase) and an ε/forcing-term (Eisenstat–Walker) study.
 - Krylov memory at m = 10 is 21 FP32 vec5 arrays (420 B/cell, 504 coupled): over the R5 budget of
@@ -407,12 +509,15 @@ against h = 1/√N.
   - FP64 Q, R, W and gradients: about 260 B.
   - FP32 L/D/U line blocks: 300 B.
   - δQ, RHS, metrics and SA: about 150 B.
+  - Multigrid coarse levels (R4): in 3D about +1/7 of the line blocks, W, metrics and δQ/RHS,
+    roughly 60–80 B.
   - One L40S holds the DPW fine grid; 8×L40S hold the extra-fine and ultra-fine grids.
 - **Grids:** downloaded by the user from the DPW site into `cases/crm/` (git-ignored).
 
 ### R6: dual-time stepping (URANS)
 
-- BDF2 in physical time, with pseudo-time inner iterations using the R1/R4 solver.
+- BDF2 in physical time, with pseudo-time inner iterations using the R1/R4 solver (including the
+  multigrid preconditioner; the 3V/(2Δt) term only strengthens the diagonal on every level).
 - Time discretization:
   - The physical-time source (3Qⁿ⁺¹ − 4Qⁿ + Qⁿ⁻¹)/(2Δt) is added to the FP64 residual.
   - 3V/(2Δt) is added to the diagonal blocks.
@@ -532,6 +637,8 @@ fixed-point structure as the primal, in mixed precision:
      donor (add `HaloExchange.exchange_adjoint`).
    - BC ghost kernels get their vector–Jacobian product from the tape.
    - The block-tridiagonal solver supports the transpose (solve with Dᵀ and swap Lᵀ/Uᵀ).
+   - The R4 multigrid preconditioner is linear (restriction = sum over children, prolongation =
+     injection, its transpose), so the transposed V-cycle preconditions the adjoint the same way.
 7. **Objectives are kernels.** C_L, C_D and C_M are already integrated on the device
    (`k_wall_sample`) and stay as differentiable kernels.
 8. **Warp backward setting.**
@@ -581,7 +688,7 @@ test input for the R0 CGNS reader. Grid files (`*.p3dfmt`, `*.cgns`) are git-ign
 | 2DCJ coflowing jet | `cases/tmr/2DCJ/` | 3 blocks, 4 levels: 9×17 ×2 + 33×33 up to 65×129 ×2 + 257×257 (finest 129×257 ×2 + 513×513 not downloaded) | Plate C_D, u at three x-stations, u(x) at y = 0 |
 | 2DB bump-in-channel | `cases/tmr/2DB/` | 89×41, 177×81, 353×161 (705×321, 1409×641 not downloaded) | C_f at x = 0.75; Cp, C_f on the bump |
 | NACA 0012 | `cases/tmr/naca0012/` | 113×33, 225×65, 449×129, 897×257 (1793×513 optional) | C_L, C_D, Cp at α = 0°, 10°, 15° |
-| CRM wing-body | `cases/crm/` | DPW-5 common structured family | DPW-5/6 SA results, NTF/Ames data |
+| CRM wing-body | `cases/crm/` | DPW-5 common structured family: L1 (0.64M cells, 5 zones, CGNS and Plot3D; `case_l1.yaml`, fixed α, used to develop the R4 multigrid) | DPW-5/6 SA results, NTF/Ames data |
 
 Also useful:
 - The TMR SA MMS (R2).

@@ -191,6 +191,17 @@ class SolverCfg:
 
 
 @dataclass
+class MultigridCfg:
+    """Geometric multigrid hierarchy for the implicit solver (grid/coarsen.py; docs/plan_rans.md R4)."""
+
+    # coarse levels requested (0: none). Fewer are built when the cell counts stop allowing it;
+    # with levels > 0 the partition cuts are aligned so coarse sub-blocks are halved fine ones.
+    levels: int = 0
+    # an axis is halved only while the half keeps at least this many cells (and the ghost layers)
+    min_cells: int = 2
+
+
+@dataclass
 class RansCfg:
     """Steady implicit solver (solver.mode: rans). The residual precision is numerics.precision."""
 
@@ -232,6 +243,7 @@ class RansCfg:
     krylov_sweeps: int = 4  # line sweeps per preconditioner application (0: adaptive, as relax)
     fd_epsilon: float = 1.0e-7  # jfnk: largest perturbation of Q relative to the free-stream scales
     krylov_stall: float = 0.99  # a cycle with less drop takes the preconditioner (defect-correction) step
+    multigrid: MultigridCfg = field(default_factory=MultigridCfg)
 
 
 @dataclass
@@ -430,6 +442,8 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("rans.krylov_tolerance must be in [0, 1) and rans.fd_epsilon > 0")
     if not 0 < cfg.rans.krylov_stall <= 1:
         raise ConfigError("rans.krylov_stall must be in (0, 1]")
+    if cfg.rans.multigrid.levels < 0 or cfg.rans.multigrid.min_cells < 1:
+        raise ConfigError("rans.multigrid: need levels >= 0 and min_cells >= 1")
     if not 0 < cfg.rans.relax_limit < 1:
         raise ConfigError("rans.relax_limit must be in (0, 1)")
     if cfg.rans.turbulence != "none" and cfg.solver.mode != "rans":

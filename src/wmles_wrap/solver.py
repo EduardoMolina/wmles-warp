@@ -15,6 +15,7 @@ import warp as wp
 
 from .config import CaseConfig
 from .grid.block import SubBlock
+from .grid.coarsen import alignment, coarsen_grid, coarsen_subs, coarsening_plan
 from .grid.connectivity import (
     assign_boundary_conditions,
     build_halo_maps,
@@ -88,7 +89,10 @@ def _handedness(x: np.ndarray) -> float:
 
 
 class Solver:
-    def __init__(self, cfg: CaseConfig):
+    def __init__(self, cfg: CaseConfig, *, coarse_of: Solver | None = None):
+        """``coarse_of``: build the next multigrid level below that solver instead of reading the
+        grid (grid/coarsen.py): its grid with every other node along the coarsened axes, its
+        sub-blocks with halved ranges on the same devices, its line axes, no turbulence model."""
         init_warp()
         self.cfg = cfg
         self.prec = get_precision(cfg.numerics.precision)
@@ -96,9 +100,14 @@ class Solver:
         self.gas = GasModel.from_config(cfg)
         self.step = 0
         self.time = 0.0
+        self.level = 0 if coarse_of is None else coarse_of.level + 1
+        self._coarse: list[Solver] | None = None
 
         t0 = _time.perf_counter()
-        self.grid = load_grid(cfg)
+        if coarse_of is None:
+            self.grid = load_grid(cfg)
+        else:
+            self.grid = coarsen_grid(coarse_of.grid, coarse_of.mg_plan[0])
         self.parent_blocks = self.grid.blocks
         parents = parent_blocks_as_subs(self.parent_blocks)
         translations = [p.translation for p in cfg.periodic]
@@ -106,17 +115,33 @@ class Solver:
         check_imported_interfaces(self.grid, self.interfaces)
         build_padded_nodes(parents, self.interfaces, self.ng)
 
-        self.devices = resolve_devices(cfg.parallel.devices)
-        self.peer = enable_peer_access(self.devices)
-        nparts = resolve_partitions(cfg.parallel.partitions, self.devices)
-        self.line_axes: list[int] | None = None  # per parent block, with parallel.keep_lines
-        if cfg.parallel.keep_lines or cfg.solver.mode == "rans":
-            assign_boundary_conditions(parents, self.interfaces, cfg.boundaries, self.grid.labels)
-            walls = {(p.id, f) for p in parents for f, bc in p.face_bc.items() if bc.type in WALL_BC_TYPES}
-            self.line_axes = line_axes(self.parent_blocks, walls)
-        self.subs: list[SubBlock] = split_blocks(self.parent_blocks, nparts, min_cells=max(4, self.ng),
-                                                 keep_axes=self.line_axes)
-        self.device_load = assign_devices(self.subs, self.devices)
+        if coarse_of is None:
+            self.devices = resolve_devices(cfg.parallel.devices)
+            self.peer = enable_peer_access(self.devices)
+            nparts = resolve_partitions(cfg.parallel.partitions, self.devices)
+            self.line_axes: list[int] | None = None  # per parent block, with parallel.keep_lines
+            if cfg.parallel.keep_lines or cfg.solver.mode == "rans":
+                assign_boundary_conditions(parents, self.interfaces, cfg.boundaries, self.grid.labels)
+                walls = {(p.id, f) for p in parents for f, bc in p.face_bc.items() if bc.type in WALL_BC_TYPES}
+                self.line_axes = line_axes(self.parent_blocks, walls)
+            mg = cfg.rans.multigrid
+            # coarsening factors of the levels below this one (rans only)
+            self.mg_plan = (coarsening_plan(self.parent_blocks, mg.levels, max(mg.min_cells, self.ng))
+                            if cfg.solver.mode == "rans" and mg.levels > 0 else [])
+            if 0 < len(self.mg_plan) < mg.levels:
+                log.warning("rans.multigrid.levels = %d: the grid allows only %d coarse levels",
+                            mg.levels, len(self.mg_plan))
+            align = alignment(self.mg_plan, len(self.parent_blocks)) if self.mg_plan else None
+            self.subs: list[SubBlock] = split_blocks(self.parent_blocks, nparts, min_cells=max(4, self.ng),
+                                                     keep_axes=self.line_axes, align=align)
+            self.device_load = assign_devices(self.subs, self.devices)
+        else:
+            self.devices, self.peer = coarse_of.devices, coarse_of.peer
+            # the fine line axes: coarse lines are then the fine (whole) lines halved
+            self.line_axes = coarse_of.line_axes
+            self.mg_plan = coarse_of.mg_plan[1:]
+            self.subs = coarsen_subs(coarse_of.subs, coarse_of.mg_plan[0], self.parent_blocks)
+            self.device_load = {d: sum(s.ncells for s in self.subs if s.device == d) for d in self.devices}
         slice_padded_nodes(self.subs, parents, self.ng)
         assign_boundary_conditions(self.subs, self.interfaces, cfg.boundaries, self.grid.labels)
 
@@ -129,13 +154,26 @@ class Solver:
         self.init_freestream()
         self.turbulence = None
         self.integrator = Integrator(self)
-        if cfg.solver.mode == "rans" and cfg.rans.turbulence == "sa":
+        if cfg.solver.mode == "rans" and cfg.rans.turbulence == "sa" and self.level == 0:
             from .numerics.sa import SAModel
 
             self.turbulence = SAModel(self)
-        if cfg.init.type == "channel":
+        if cfg.init.type == "channel" and self.level == 0:
             self.init_channel()
         self.setup_time = _time.perf_counter() - t0
+
+    def coarse_levels(self) -> list[Solver]:
+        """The multigrid levels below this one (rans.multigrid), finest first, built on first use."""
+        if self._coarse is None:
+            self._coarse = []
+            cur = self
+            while cur.mg_plan:
+                cur = Solver(self.cfg, coarse_of=cur)
+                self._coarse.append(cur)
+            if self._coarse:
+                log.info("multigrid: %d coarse levels, cells %s", len(self._coarse),
+                         " / ".join(str(sum(s.ncells for s in lev.subs)) for lev in [self, *self._coarse]))
+        return self._coarse
 
     # ---- state ------------------------------------------------------------------------------
     def _alloc_state(self, s: SubBlock) -> wp.array:

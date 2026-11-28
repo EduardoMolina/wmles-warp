@@ -70,6 +70,7 @@ At 64³ the curves move toward the DNS, but none has converged: all peak about 1
 | TMR open BCs: inflow_total (p0, T0, direction, R+), back pressure; linearized ghosts vs FD Jacobian; wall data | `tests/test_open_bcs.py` | conditions to 1e-12; boundary blocks within 6 % of FD (85 % with frozen ghosts) |
 | TMR NACA 0012, α = 10°, SA, family II | `sa_naca0012.py` | see below |
 | FGMRES / Jacobian-free Newton–Krylov (R4): operator solve, product vs central differences, coupled SA, partitioning | `tests/test_krylov.py`; `--rans '{linear_solver: fgmres}'` on the `sa_*.py` scripts | true linear residual 1e-9; product within 1e-6; bitwise partition-independent; 2DZP SA 526/245/246 → 79/89/126 iterations, same C_f (CPU wall time not lower yet, plan_rans.md R4) |
+| Multigrid coarse levels (R4 M1): coarsening rules, aligned cuts, nested TMR family, partitioning, CRM L1 | `tests/test_multigrid.py` | coarsened 2DZP 69×49 = 35×25 file bit for bit (and identical implicit iterations); coarse residuals bitwise equal for 1 and 4 partitions; CRM L1 5 levels (638 976 → 288 cells), all 78 interfaces matched, positive volumes |
 
 All TMR runs use `numerics.flux: roe_muscl` with `numerics.limiter: none` (unlimited κ = 1/3 MUSCL, as
 CFL3D runs these subsonic cases). The default van Albada limiter clips smooth peaks: on the NACA 0012

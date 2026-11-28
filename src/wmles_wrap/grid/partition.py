@@ -44,10 +44,14 @@ def line_axes(blocks: list[np.ndarray], wall_faces: set[tuple[int, int]] | None 
 
 
 def split_blocks(blocks: list[np.ndarray], nparts: int, min_cells: int = 4,
-                 keep_axes: list[int | None] | None = None) -> list[SubBlock]:
+                 keep_axes: list[int | None] | None = None,
+                 align: list[tuple[int, int, int]] | None = None) -> list[SubBlock]:
     """Recursively bisect the largest piece along its longest cell direction until there are
     at least ``nparts`` pieces. Pieces are never split below ``min_cells`` cells in a direction,
     and never along ``keep_axes[parent]`` (the line axis, so implicit lines stay whole).
+    ``align[parent]``: cuts along each axis fall on multiples of it (multigrid coarse levels, see
+    grid/coarsen.py); the cut is the largest multiple not above the midpoint. Without it the
+    split is unchanged.
     """
     pieces = []  # (parent, lo, hi)
     for b, x in enumerate(blocks):
@@ -58,17 +62,26 @@ def split_blocks(blocks: list[np.ndarray], nparts: int, min_cells: int = 4,
         _, lo, hi = p
         return int(np.prod([h - l for l, h in zip(lo, hi)]))
 
+    def cut(nc: int, a: int) -> int:
+        """Offset of the cut in a piece of nc cells (0: not splittable)."""
+        off = a * ((nc // a) // 2)
+        return off if off >= min_cells and nc - off >= min_cells else 0
+
     while len(pieces) < nparts:
         pieces.sort(key=ncells, reverse=True)
         for idx, (b, lo, hi) in enumerate(pieces):
             nc = [h - l for l, h in zip(lo, hi)]
             keep = keep_axes[b] if keep_axes is not None else None
-            ax = max((a for a in range(3) if a != keep), key=lambda a: (nc[a], -a))
-            if nc[ax] >= 2 * min_cells:
+            al = align[b] if align is not None else (1, 1, 1)
+            # largest axis first; with a = 1 a smaller axis is never splittable when the largest
+            # is not, so this is the plain largest-axis bisection
+            axes = sorted((a for a in range(3) if a != keep), key=lambda a: (-nc[a], a))
+            ax = next((a for a in axes if cut(nc[a], al[a])), None)
+            if ax is not None:
                 break
         else:
             break  # nothing splittable left
-        mid = lo[ax] + nc[ax] // 2
+        mid = lo[ax] + cut(nc[ax], al[ax])
         hi1 = list(hi)
         hi1[ax] = mid
         lo2 = list(lo)

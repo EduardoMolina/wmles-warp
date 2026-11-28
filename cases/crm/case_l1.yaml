@@ -1,0 +1,31 @@
+# NASA CRM wing-body, DPW-5 common structured grid L1 (tiny, 0.64M cells, 5 zones -> 22 blocks
+# after patch splitting). Development case for the R4 multigrid, not a DPW result: fixed alpha,
+# no C_L driver. Coordinates in inches, x streamwise, y spanwise (y = 0 symmetry plane), z up, so
+# the angle of attack enters as flow.beta (as for the TMR NACA 0012 grids).
+grid:
+  file: L1.T.rev01.cgns
+  format: cgns
+flow:
+  mach: 0.85
+  reynolds: 5.0e+6         # based on c_ref
+  temperature: 310.93      # 100 F
+  ref_length: 275.8        # c_ref [in]
+  beta: 2.5                # angle of attack [deg] in the x-z plane
+  ref_area: 3.9093         # S_ref/2 = 297360 in^2 over c_ref^2 (half model)
+sgs: {model: none}
+wall_model: {type: none}
+numerics:
+  flux: roe_muscl
+  limiter: van_albada      # transonic
+solver: {mode: rans}
+rans:
+  turbulence: sa
+  max_iterations: 2000
+  tolerance: 1.0e-08
+boundaries:
+  - {patches: [BCWallViscousHeatFlux], type: wall}
+  - {patches: [BCSymmetryPlane], type: slip}
+  - {patches: [BCFarfield], type: farfield}
+run: {log_every: 10}
+output: {dir: out}
+parallel: {devices: [cpu], partitions: 1}

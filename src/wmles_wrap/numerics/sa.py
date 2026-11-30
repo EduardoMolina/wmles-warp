@@ -372,6 +372,8 @@ def sa_kernels(mp: MixedPrecision):
         diag = lam / cfl
         lo = rs(0.0)
         up = rs(0.0)
+        Wi_s = to_s5(Wi)
+        nti_s = s(nti)
         for a in range(3):
             for side in range(2):
                 nb = wp.vec3i(idx[0], idx[1], idx[2])
@@ -380,11 +382,12 @@ def sa_kernels(mp: MixedPrecision):
                 else:
                     nb[a] = nb[a] + 1
                 S = face_S(Si, Sj, Sk, idx, a, side)
-                c = face_coefs(Wi, W[nb[0], nb[1], nb[2]], nti, nut[nb[0], nb[1], nb[2]], xi,
-                               xc[nb[0], nb[1], nb[2]], S, p)
-                dc = wp.max(c[1], zero)
-                own = dc - c[0]  # dRes_i/dnut_i
-                off = c[0] - dc  # dRes_i/dnut_j
+                # face coefficients in the solve precision, as in k_line (the blocks are stored in it)
+                c = face_coefs_s(Wi_s, to_s5(W[nb[0], nb[1], nb[2]]), nti_s, s(nut[nb[0], nb[1], nb[2]]),
+                                 to_s3(xc[nb[0], nb[1], nb[2]] - xi), to_s3(S), p)
+                dc = wp.max(c[1], s_zero)
+                own = rs(dc - c[0])  # dRes_i/dnut_i
+                off = rs(c[0] - dc)  # dRes_i/dnut_j
                 diag = diag + own
                 inside = nb[a] >= ng and nb[a] < ng + nc[a]
                 code = fcode[2 * a + side]

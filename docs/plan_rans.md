@@ -488,14 +488,24 @@ increment below).
     iteration count on the CPU, and time it on the GPU only with 3D grids.
 
 **Next:**
-- **Done on the CPU: SA sweep in the solve precision.** `sa.k_line` now converts W, ν̃ and S to the
-  solve precision and calls `face_coefs_s` (the centroid difference x_j − x_i is still taken in
-  FP64, then converted: near-wall spacings of 1e-7 would lose all digits in FP32). No memory added.
-  2DZP levels 3 and 2: relax has the same iteration counts (244, 246) and C_f, C_D to 6 digits;
-  FGMRES has 91 and 124 iterations (was 90 and 126). Expected on the A10G: a relax iteration drops
-  from 247 to about 170 ms, and the Krylov preconditioner from 147 to about 70 ms; re-run
-  `gpu_check.py` to confirm. Then look at the SA assembly (25 ms, about the cost of the 5×5
-  mean-flow assembly; its FP64 source derivative may have to stay).
+- **Done: SA sweep in the solve precision.** `sa.k_line` now converts W, ν̃ and S to the solve
+  precision and calls `face_coefs_s` (the centroid difference x_j − x_i is still taken in FP64,
+  then converted: near-wall spacings of 1e-7 would lose all digits in FP32). No memory added.
+  2DZP levels 3 and 2 (CPU): relax has the same iteration counts (244, 246) and C_f, C_D to 6
+  digits; FGMRES has 91 and 124 iterations (was 90 and 126). A10G (`gpu_check.py --skip correct`,
+  still race-free and partition-independent): SA sweep 24.9 → 2.7 ms, a relax iteration
+  247 → 158 ms, an FGMRES iteration 300 → 211 ms, the Krylov preconditioner 147 → 57 ms.
+  - A relax iteration now splits about evenly: FP64 residuals 51 ms (mean flow 32, SA 19),
+    assemblies 53 ms (mean flow 28, SA 25), line sweeps 56 ms (mean flow 4 × 11.4, SA 4 × 2.7).
+    Per Krylov vector, the JFNK product (48 ms, FP64 residual) is now close to the preconditioner
+    (57 ms).
+- **Done on the CPU: SA assembly face coefficients in the solve precision.** The 25 ms SA assembly
+  cost as much as the 5×5 mean-flow assembly. `sa.k_assemble` now calls `face_coefs_s` as `k_line`
+  does: the blocks are stored in FP32 anyway, and the diagonal still sums them in FP64 together with
+  the time term, the boundary factors and the source derivative. The source derivative stays in
+  FP64: it is a one-sided difference with h = 1e-6 relative. 2DZP levels 3 and 2: relax 245 and
+  246 iterations (was 244, 246); FGMRES 91 and 128 (was 91, 124); C_f and C_D unchanged to 6
+  digits. Re-run `gpu_check.py --skip correct` for the A10G timing.
 - Run `gpu_check.py` on a g6e (L40S).
 - **Geometric linear multigrid preconditioner** (the decision above). It gives the coupling across
   the lines that both relax and FGMRES lack on 2DB.

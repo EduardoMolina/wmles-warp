@@ -9,149 +9,12 @@
   "n": 128,
   "levels": "3,2,1",
   "reps": 10,
-  "skip": "",
+  "skip": "correct",
   "no_cpu": false,
   "out": null
  },
  "errors": {},
  "device_total_memory_gb": 23.686938624,
- "correct": {
-  "pass": true,
-  "rows": [
-   {
-    "level": 3,
-    "solver": "relax",
-    "device": {
-     "cells": 3264,
-     "cf": 0.0027213473941918326,
-     "cd": 0.0028799071761258163,
-     "iterations": 244,
-     "converged": true,
-     "seconds": 13.278818193000916
-    },
-    "cpu": {
-     "cells": 3264,
-     "cf": 0.00272134739419109,
-     "cd": 0.00287990717612835,
-     "iterations": 244,
-     "converged": true,
-     "seconds": 12.830526671998086
-    },
-    "cf_diff": 2.728928194528635e-13,
-    "cd_diff": 8.79740724712974e-13
-   },
-   {
-    "level": 3,
-    "solver": "fgmres",
-    "device": {
-     "cells": 3264,
-     "cf": 0.002721347351126901,
-     "cd": 0.0028799071380788367,
-     "iterations": 90,
-     "converged": true,
-     "seconds": 17.71109865299877
-    },
-    "cpu": {
-     "cells": 3264,
-     "cf": 0.0027213473544448687,
-     "cd": 0.0028799071411538093,
-     "iterations": 90,
-     "converged": true,
-     "seconds": 18.57806301399978
-    },
-    "cf_diff": 1.2192371556807302e-09,
-    "cd_diff": 1.0677332351605173e-09
-   },
-   {
-    "level": 2,
-    "solver": "relax",
-    "device": {
-     "cells": 13056,
-     "cf": 0.0027088249447294334,
-     "cd": 0.0028652657894698607,
-     "iterations": 246,
-     "converged": true,
-     "seconds": 49.94071505700049
-    },
-    "cpu": {
-     "cells": 13056,
-     "cf": 0.002708824944733044,
-     "cd": 0.0028652657894954548,
-     "iterations": 246,
-     "converged": true,
-     "seconds": 60.8110382249979
-    },
-    "cf_diff": 1.3328227410625004e-12,
-    "cd_diff": 8.932521389226622e-12
-   },
-   {
-    "level": 2,
-    "solver": "fgmres",
-    "device": {
-     "cells": 13056,
-     "cf": 0.0027088248959959587,
-     "cd": 0.002865265795600769,
-     "iterations": 123,
-     "converged": true,
-     "seconds": 58.77537330999985
-    },
-    "cpu": {
-     "cells": 13056,
-     "cf": 0.0027088248983468924,
-     "cd": 0.0028652658016445334,
-     "iterations": 126,
-     "converged": true,
-     "seconds": 91.51760601800197
-    },
-    "cf_diff": 8.678795460070887e-10,
-    "cd_diff": 2.1093207180911122e-09
-   },
-   {
-    "level": 1,
-    "solver": "relax",
-    "device": {
-     "cells": 52224,
-     "cf": 0.0027058813428220874,
-     "cd": 0.002861163756921542,
-     "iterations": 339,
-     "converged": true,
-     "seconds": 221.54857598100352
-    },
-    "cpu": {
-     "cells": 52224,
-     "cf": 0.002705881342811387,
-     "cd": 0.002861163756909888,
-     "iterations": 339,
-     "converged": true,
-     "seconds": 370.4356101509984
-    },
-    "cf_diff": 3.9543923691098826e-12,
-    "cd_diff": 4.073186232744774e-12
-   },
-   {
-    "level": 1,
-    "solver": "fgmres",
-    "device": {
-     "cells": 52224,
-     "cf": 0.002705880080374801,
-     "cd": 0.0028611624990320076,
-     "iterations": 216,
-     "converged": true,
-     "seconds": 295.4850759009969
-    },
-    "cpu": {
-     "cells": 52224,
-     "cf": 0.002705880165769576,
-     "cd": 0.0028611626095640112,
-     "iterations": 213,
-     "converged": true,
-     "seconds": 624.05032441
-    },
-    "cf_diff": 3.1558964108668874e-08,
-    "cd_diff": 3.8631849608172786e-08
-   }
-  ]
- },
  "race": {
   "pass": true,
   "relax repeat": {
@@ -163,7 +26,7 @@
    "max_rel_diff": 0.0
   },
   "relax vs cpu": {
-   "max_rel_diff": 1.1228709622662402e-08
+   "max_rel_diff": 1.1228709706718349e-08
   },
   "fgmres repeat": {
    "identical": true,
@@ -174,7 +37,7 @@
    "max_rel_diff": 0.0
   },
   "fgmres vs cpu": {
-   "max_rel_diff": 2.2322645493344272e-08
+   "max_rel_diff": 1.860220457778689e-08
   },
   "coarse operators 4 partitions": {
    "identical": true
@@ -186,48 +49,48 @@
  "timing": {
   "float64": {
    "residual (mean flow, ghosts)": {
-    "ms": 32.09866450015397,
-    "ns_per_cell": 15.305835962368953,
+    "ms": 32.09450099529931,
+    "ns_per_cell": 15.303850648545891,
     "cells": 2097152
    },
    "residual (SA)": {
-    "ms": 19.40147599998454,
-    "ns_per_cell": 9.251344680778761,
+    "ms": 19.40128900241689,
+    "ns_per_cell": 9.25125551339001,
     "cells": 2097152
    },
    "residual norms (mean flow + SA)": {
-    "ms": 1.557851501274854,
-    "ns_per_cell": 0.7428414827703733,
+    "ms": 1.5709715007687919,
+    "ns_per_cell": 0.7490975860446891,
     "cells": 2097152
    },
    "assemble line blocks (mean flow)": {
-    "ms": 27.799638997748843,
-    "ns_per_cell": 13.255900858759329,
+    "ms": 28.020988997013774,
+    "ns_per_cell": 13.361448763377082,
     "cells": 2097152
    },
    "assemble line blocks (SA)": {
-    "ms": 25.09176600142382,
-    "ns_per_cell": 11.964686394416724,
+    "ms": 25.09495300182607,
+    "ns_per_cell": 11.966206074631724,
     "cells": 2097152
    },
    "line sweep (mean flow)": {
-    "ms": 11.63701800032868,
-    "ns_per_cell": 5.54896259323534,
+    "ms": 11.353408001014031,
+    "ns_per_cell": 5.413726807124153,
     "cells": 2097152
    },
    "line sweep (SA)": {
-    "ms": 24.861538000550354,
-    "ns_per_cell": 11.854905128741432,
+    "ms": 2.6701069982664194,
+    "ns_per_cell": 1.2732062331516358,
     "cells": 2097152
    },
    "sweep convergence check": {
-    "ms": 0.5169169980945298,
-    "ns_per_cell": 0.2464852323982858,
+    "ms": 0.5234269992797635,
+    "ns_per_cell": 0.2495894428633516,
     "cells": 2097152
    },
    "outer iteration (relax)": {
-    "ms": 247.39905100068427,
-    "ns_per_cell": 117.96906042131627,
+    "ms": 157.88177099602763,
+    "ns_per_cell": 75.28389501382237,
     "cells": 2097152,
     "line sweeps": [
      4,
@@ -236,8 +99,8 @@
     ]
    },
    "outer iteration (fgmres)": {
-    "ms": 300.37812199952896,
-    "ns_per_cell": 143.23145008064697,
+    "ms": 211.22341199952643,
+    "ns_per_cell": 100.71917152382204,
     "cells": 2097152,
     "Krylov vectors": [
      1,
@@ -246,128 +109,128 @@
     ]
    },
    "Krylov preconditioner (4 sweeps + SA)": {
-    "ms": 146.53399999951944,
-    "ns_per_cell": 69.87285613990757,
+    "ms": 56.85560400161194,
+    "ns_per_cell": 27.110864640050856,
     "cells": 2097152
    },
    "Krylov Jacobian-free product": {
-    "ms": 47.61112599953776,
-    "ns_per_cell": 22.702754020470508,
+    "ms": 47.615271501854295,
+    "ns_per_cell": 22.704730750014445,
     "cells": 2097152
    },
    "Krylov dot products (11 vectors)": {
-    "ms": 5.161897497600876,
-    "ns_per_cell": 2.461384533691824,
+    "ms": 5.165831000340404,
+    "ns_per_cell": 2.4632601739599247,
     "cells": 2097152
    },
    "Krylov vector update (11 vectors)": {
-    "ms": 1.5032109986350406,
-    "ns_per_cell": 0.7167868607688144,
+    "ms": 1.5036359982332215,
+    "ns_per_cell": 0.7169895163694484,
     "cells": 2097152
    },
    "multigrid: restrict state + assemble": {
-    "ms": 4.789687001903076,
-    "ns_per_cell": 2.2839007386699084,
+    "ms": 4.831357000512071,
+    "ns_per_cell": 2.30377054238895,
     "cells": 2097152
    },
    "level 1: restrict state": {
-    "ms": 0.5633629989461042,
-    "ns_per_cell": 2.1490592916340034,
+    "ms": 0.5605224978353363,
+    "ns_per_cell": 2.138223639813752,
     "cells": 262144
    },
    "level 1: assemble operator": {
-    "ms": 3.455958500126144,
-    "ns_per_cell": 13.183435440544677,
+    "ms": 3.4978589974343777,
+    "ns_per_cell": 13.343273153054724,
     "cells": 262144
    },
    "level 1: restrict residual": {
-    "ms": 0.1447119993827073,
-    "ns_per_cell": 0.5520324683483402,
+    "ms": 0.14638200082117692,
+    "ns_per_cell": 0.5584030182692601,
     "cells": 262144
    },
    "level 1: prolong correction": {
-    "ms": 0.23398300072585698,
-    "ns_per_cell": 0.892574313071659,
+    "ms": 0.23327850067289546,
+    "ns_per_cell": 0.889886858645994,
     "cells": 262144
    },
    "level 2: restrict state": {
-    "ms": 0.5072769999969751,
-    "ns_per_cell": 15.480865478423311,
+    "ms": 0.513501996465493,
+    "ns_per_cell": 15.670837294479156,
     "cells": 32768
    },
    "level 2: assemble operator": {
-    "ms": 0.5553275004785974,
-    "ns_per_cell": 16.94725038081657,
+    "ms": 0.5579575008596294,
+    "ns_per_cell": 17.027511622913494,
     "cells": 32768
    },
    "level 2: restrict residual": {
-    "ms": 0.04874049955105875,
-    "ns_per_cell": 1.4874420029009627,
+    "ms": 0.04888100011157803,
+    "ns_per_cell": 1.4917297397332163,
     "cells": 32768
    },
    "level 2: prolong correction": {
-    "ms": 0.05885599966859445,
-    "ns_per_cell": 1.7961425680113052,
+    "ms": 0.059060501371277496,
+    "ns_per_cell": 1.8023834646996306,
     "cells": 32768
    },
    "level 3: restrict state": {
-    "ms": 0.5059020004409831,
-    "ns_per_cell": 123.51123057641189,
+    "ms": 0.5177370003366377,
+    "ns_per_cell": 126.40063484781194,
     "cells": 4096
    },
    "level 3: assemble operator": {
-    "ms": 0.2574484988144832,
-    "ns_per_cell": 62.85363740587968,
+    "ms": 0.25905849906848744,
+    "ns_per_cell": 63.24670387414244,
     "cells": 4096
    },
    "level 3: restrict residual": {
-    "ms": 0.04515599903243128,
-    "ns_per_cell": 11.024413826277168,
+    "ms": 0.045149998186388984,
+    "ns_per_cell": 11.022948775973873,
     "cells": 4096
    },
    "level 3: prolong correction": {
-    "ms": 0.045840499296900816,
-    "ns_per_cell": 11.191528148657426,
+    "ms": 0.047690500650787726,
+    "ns_per_cell": 11.643188635446222,
     "cells": 4096
    },
    "level 0: line sweep": {
-    "ms": 11.779754500821582,
-    "ns_per_cell": 5.617024660502235,
+    "ms": 11.42762399831554,
+    "ns_per_cell": 5.449115752370615,
     "cells": 2097152
    },
    "level 0: linear residual (apply)": {
-    "ms": 2.8094094996049535,
-    "ns_per_cell": 1.3396308420204894,
+    "ms": 2.8122840049036313,
+    "ns_per_cell": 1.3410015129583508,
     "cells": 2097152
    },
    "level 1: line sweep": {
-    "ms": 3.042907499548164,
-    "ns_per_cell": 11.607770918076188,
+    "ms": 3.0186720032361336,
+    "ns_per_cell": 11.51531983656362,
     "cells": 262144
    },
    "level 1: linear residual (apply)": {
-    "ms": 0.38255000254139304,
-    "ns_per_cell": 1.4593124486594888,
+    "ms": 0.3868349995173048,
+    "ns_per_cell": 1.475658414906711,
     "cells": 262144
    },
    "level 2: line sweep": {
-    "ms": 1.6835780006658752,
-    "ns_per_cell": 51.37872316485215,
+    "ms": 1.6779835023044143,
+    "ns_per_cell": 51.20799262403608,
     "cells": 32768
    },
    "level 2: linear residual (apply)": {
-    "ms": 0.1364819981972687,
-    "ns_per_cell": 4.1651000426412566,
+    "ms": 0.13598149962490425,
+    "ns_per_cell": 4.1498260383576735,
     "cells": 32768
    },
    "level 3: line sweep": {
-    "ms": 0.9330680004495662,
-    "ns_per_cell": 227.79980479725737,
+    "ms": 0.923313000384951,
+    "ns_per_cell": 225.41821298460718,
     "cells": 4096
    },
    "level 3: linear residual (apply)": {
-    "ms": 0.09606149978935719,
-    "ns_per_cell": 23.45251459701103,
+    "ms": 0.09676149420556612,
+    "ns_per_cell": 23.623411671280792,
     "cells": 4096
    }
   },
@@ -379,21 +242,21 @@
   },
   "float32": {
    "residual (mean flow, ghosts)": {
-    "ms": 3.282785997726023,
-    "ns_per_cell": 1.5653543461446873,
+    "ms": 3.277321004134137,
+    "ns_per_cell": 1.562748434130734,
     "cells": 2097152
    },
    "assemble line blocks (mean flow)": {
-    "ms": 25.268643998060725,
-    "ns_per_cell": 12.049028395681727,
+    "ms": 25.703871502628317,
+    "ns_per_cell": 12.256561042131576,
     "cells": 2097152
    },
    "line sweep (mean flow)": {
-    "ms": 11.013643999831402,
-    "ns_per_cell": 5.251714706340504,
+    "ms": 10.56690699988394,
+    "ns_per_cell": 5.0386939048213675,
     "cells": 2097152
    }
   },
-  "sweep_fp64_over_fp32_inputs": 1.0566001589035219
+  "sweep_fp64_over_fp32_inputs": 1.0744305785163748
  }
 }

@@ -499,13 +499,21 @@ increment below).
     assemblies 53 ms (mean flow 28, SA 25), line sweeps 56 ms (mean flow 4 × 11.4, SA 4 × 2.7).
     Per Krylov vector, the JFNK product (48 ms, FP64 residual) is now close to the preconditioner
     (57 ms).
-- **Done on the CPU: SA assembly face coefficients in the solve precision.** The 25 ms SA assembly
-  cost as much as the 5×5 mean-flow assembly. `sa.k_assemble` now calls `face_coefs_s` as `k_line`
-  does: the blocks are stored in FP32 anyway, and the diagonal still sums them in FP64 together with
-  the time term, the boundary factors and the source derivative. The source derivative stays in
-  FP64: it is a one-sided difference with h = 1e-6 relative. 2DZP levels 3 and 2: relax 245 and
+- **Done: SA assembly face coefficients in the solve precision.** The 25 ms SA assembly cost as
+  much as the 5×5 mean-flow assembly. `sa.k_assemble` now calls `face_coefs_s` as `k_line` does:
+  the blocks are stored in FP32 anyway, and the diagonal still sums them in FP64 together with the
+  time term, the boundary factors and the source derivative. The source derivative stays in FP64:
+  it is a one-sided difference with h = 1e-6 relative. 2DZP levels 3 and 2 (CPU): relax 245 and
   246 iterations (was 244, 246); FGMRES 91 and 128 (was 91, 124); C_f and C_D unchanged to 6
-  digits. Re-run `gpu_check.py --skip correct` for the A10G timing.
+  digits. A10G (still race-free and partition-independent): SA assembly 25.1 → 11.8 ms, a relax
+  iteration 158 → 145 ms, an FGMRES iteration 211 → 198 ms.
+  - Together with the sweep: relax 247 → 145 ms (1.7×), FGMRES 300 → 198 ms (1.5×). A relax
+    iteration is now FP64 residuals 51 ms (36 %), assemblies 40 ms (mean flow 28, SA 12) and line
+    sweeps 56 ms (mean flow 45, SA 11). SA is a quarter of the iteration (residual 19, assembly
+    12, sweeps 11).
+  - What is left is mostly not precision. The FP64 residual is the defect-correction design. The
+    mean-flow assembly and sweeps take only 1.1× as long with FP64 inputs as with FP32 inputs:
+    they are 5×5 block work.
 - Run `gpu_check.py` on a g6e (L40S).
 - **Geometric linear multigrid preconditioner** (the decision above). It gives the coupling across
   the lines that both relax and FGMRES lack on 2DB.

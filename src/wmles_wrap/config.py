@@ -52,8 +52,15 @@ class FlowCfg:
     alpha: float = 0.0  # angle of attack [deg] (x-y plane)
     beta: float = 0.0  # sideslip [deg]
     # reference area (nondimensional, units of ref_length^2) for force coefficients in forces.dat;
-    # None -> only the dimensionless forces are written
+    # None -> only the dimensionless forces and moments are written
     ref_area: float | None = None
+    # lift axis: lift is this axis made normal to the free stream (y: angle of attack as alpha in
+    # x-y; z: as beta in x-z, e.g. the CRM and TMR NACA 0012 grids); side force = lift x drag
+    lift_axis: str = "y"
+    # moment reference point and length (nondimensional, units of ref_length); moments in the grid
+    # axes, C_M = M / (q_inf ref_area moment_length)
+    moment_center: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    moment_length: float = 1.0
 
 
 @dataclass
@@ -246,11 +253,30 @@ class RansCfg:
     multigrid: MultigridCfg = field(default_factory=MultigridCfg)
 
 
+VOLUME_FIELDS = ("rho", "u", "v", "w", "p", "T", "mach", "wall_distance", "nut", "mut")
+SURFACE_FIELDS = ("yplus", "cf", "cp", "ch", "p", "T", "q")
+
+
 @dataclass
 class OutputCfg:
     dir: str = "out"
-    fields: list[str] = field(default_factory=lambda: ["rho", "u", "v", "w", "p", "T", "mach"])
+    # volume cell fields; None -> rho u v w p T mach, plus mut (eddy viscosity) with a RANS
+    # turbulence model (see volume_fields)
+    fields: list[str] | None = None
     format: str = "vtm"
+    # fields on the wall faces (wall and wall_modeled), written as surface_*.vtm with every volume
+    # output; [] -> none. yplus (first cell centroid, wall units), cf (vector tau_w / q_inf), cp,
+    # ch (Stanton number q_w / (rho U c_p (T0_inf - T_w)), isothermal walls only), p, T (wall), q
+    # (heat flux into the wall, k dT/dn)
+    surface_fields: list[str] = field(default_factory=lambda: ["yplus", "cf", "cp", "ch"])
+
+
+def volume_fields(cfg: "CaseConfig") -> list[str]:
+    """output.fields, or its default for the mode (RANS with a turbulence model adds mut)."""
+    if cfg.output.fields is not None:
+        return list(cfg.output.fields)
+    base = ["rho", "u", "v", "w", "p", "T", "mach"]
+    return base + ["mut"] if cfg.solver.mode == "rans" and cfg.rans.turbulence != "none" else base
 
 
 @dataclass
@@ -457,6 +483,13 @@ def _validate(cfg: CaseConfig) -> None:
             raise ConfigError("solver.mode: rans does not support forcing.type: constant_mass_flux")
     if cfg.flow.ref_area is not None and cfg.flow.ref_area <= 0:
         raise ConfigError("flow.ref_area must be positive")
+    choice(cfg.flow.lift_axis, ("y", "z"), "flow.lift_axis")
+    if len(cfg.flow.moment_center) != 3 or cfg.flow.moment_length <= 0:
+        raise ConfigError("flow.moment_center needs 3 components and flow.moment_length must be positive")
+    for f in cfg.output.fields or []:
+        choice(f, VOLUME_FIELDS, "output.fields")
+    for f in cfg.output.surface_fields:
+        choice(f, SURFACE_FIELDS, "output.surface_fields")
     if cfg.run.stats_every < 1:
         raise ConfigError("run.stats_every must be >= 1")
     if cfg.run.restart_keep < 0:

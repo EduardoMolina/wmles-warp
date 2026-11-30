@@ -933,16 +933,20 @@ class ImplicitSolver:
             ok = ok and h[4] <= self.cfg.tolerance * self.res0_turb
         return ok
 
-    def run(self, max_iterations: int | None = None, log_every: int = 10, history_file=None) -> bool:
+    def run(self, max_iterations: int | None = None, log_every: int = 10, history_file=None, monitor=None) -> bool:
         """Iterate until the residual has dropped by ``rans.tolerance`` (returns True) or the
-        iteration limit is reached. The last norm is that of the final state."""
+        iteration limit is reached. The last norm is that of the final state. ``monitor()`` is
+        called at every log line (and after the last iteration) and returns text for it (the
+        force monitor)."""
         n = self.cfg.max_iterations if max_iterations is None else max_iterations
         t0 = _time.perf_counter()
         converged = False
+        logged = -1
         for _ in range(n):
             res = self.iterate()
             rt = self.history[-1][4]
             if self.iteration % max(log_every, 1) == 0 or self.iteration == 1:
+                logged = self.iteration
                 extra = f"  nut drop {rt / self.res0_turb:.3e}" if self.turb is not None else ""
                 if self.krylov is not None:
                     kr = self.krylov
@@ -950,6 +954,8 @@ class ImplicitSolver:
                               + (", stalled)" if kr.stalled else ")"))
                 else:
                     extra += f"  sweeps {self.last_linear}"
+                if monitor is not None:
+                    extra += monitor()
                 log.info("iter %6d  cfl %9.4g  res %.6e  drop %.3e%s  (%.1f s)", self.iteration, self.history[-1][1],
                          res, res / self.res0, extra, _time.perf_counter() - t0)
             if not (math.isfinite(res) and math.isfinite(rt)):
@@ -957,6 +963,8 @@ class ImplicitSolver:
             if self.converged():
                 converged = True
                 break
+        if monitor is not None and self.iteration != logged and self.iteration > 0:
+            monitor()  # the final state
         if history_file is not None:
             Path(history_file).parent.mkdir(parents=True, exist_ok=True)
             self.write_history(history_file)

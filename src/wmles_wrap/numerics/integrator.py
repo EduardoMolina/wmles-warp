@@ -449,16 +449,6 @@ class Integrator:
                           inputs=[d.W, S[ax], ax, side, self.ng, d.sub.nc[ax], f.tw, f.q, p_inf, int(accumulate)],
                           outputs=[f.force, f.acc], device=d.sub.device)
 
-    def wall_forces(self) -> np.ndarray:
-        """Total force (3,) exerted by the fluid on all wall-modeled faces: modeled shear (as used
-        in the last step) plus pressure relative to the free-stream pressure."""
-        if not any(d.wm for d in self.data.values()):
-            return np.full(3, np.nan)
-        self.update_primitives()
-        self._wall_sample(accumulate=False)
-        return sum(f.force.numpy().astype(np.float64).reshape(-1, 3).sum(axis=0)
-                   for d in self.data.values() for f in d.wm.values())
-
     # ---- statistics ------------------------------------------------------------------------
     def accumulate_stats(self) -> None:
         self.update_primitives()

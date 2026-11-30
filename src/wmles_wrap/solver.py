@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
-from .config import CaseConfig
+from .config import FACE_NAMES, CaseConfig, volume_fields
 from .grid.block import SubBlock
 from .grid.coarsen import alignment, coarsen_grid, coarsen_subs, coarsening_plan
 from .grid.connectivity import (
@@ -27,7 +27,7 @@ from .grid.connectivity import (
 from .grid.metrics import Metrics, compute_metrics
 from .grid.partition import WALL_BC_TYPES, assign_devices, line_axes, split_blocks
 from .grid.patches import SplitGrid, split_at_patches, unsplit
-from .grid.wall_distance import WallDistance, compute_wall_distance
+from .grid.wall_distance import WallDistance, compute_wall_distance, wall_faces
 from .io.cgns import read_cgns
 from .io.extrude import extrude_block
 from .io.nmf import read_nmf
@@ -150,6 +150,7 @@ class Solver:
         }
         self.halo = HaloExchanger(self.subs, build_halo_maps(self.subs, self.interfaces, self.ng))
         self._wall_distance: WallDistance | None = None
+        self._surface_writer: SnapshotWriter | None = None
         self.U = {s.id: self._alloc_state(s) for s in self.subs}
         self.init_freestream()
         self.turbulence = None
@@ -323,29 +324,55 @@ class Solver:
         return xf, S
 
     # ---- force monitor ------------------------------------------------------------------------
-    def force_coefficients(self) -> np.ndarray:
-        """[Fx, Fy, Fz, CL, CD] on the wall-modeled faces. CL/CD use flow.ref_area (NaN if unset),
-        free-stream dynamic pressure 1/2 (rho_inf = |u_inf| = 1), drag along the free stream and
-        lift normal to it in the x-y plane."""
-        F = self.integrator.wall_forces()
-        cl = cd = np.nan
-        if self.cfg.flow.ref_area:
-            a, b = np.radians(self.cfg.flow.alpha), np.radians(self.cfg.flow.beta)
-            qa = 0.5 * self.cfg.flow.ref_area
-            cd = float(F @ [np.cos(a) * np.cos(b), np.sin(a) * np.cos(b), np.sin(b)]) / qa
-            cl = float(F @ [-np.sin(a), np.cos(a), 0.0]) / qa
-        return np.array([*F, cl, cd])
+    FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
 
-    def _log_forces(self) -> str:
+    def force_axes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(drag, lift, side) unit vectors: drag along the free stream, lift = flow.lift_axis made
+        normal to it, side = lift x drag."""
+        _, u, v, w, _ = self.gas.freestream(self.cfg.flow.alpha, self.cfg.flow.beta)
+        drag = np.array([u, v, w]) / np.linalg.norm([u, v, w])
+        up = np.eye(3)["xyz".index(self.cfg.flow.lift_axis)]
+        lift = up - (up @ drag) * drag
+        lift /= np.linalg.norm(lift)
+        return drag, lift, np.cross(lift, drag)
+
+    def force_coefficients(self) -> np.ndarray:
+        """FORCE_COLUMNS on all wall faces (resolved and wall-modeled; post/surface.py): force of the
+        fluid (shear plus pressure relative to p_inf), C_L, C_D, C_S (flow.lift_axis), moment about
+        flow.moment_center in the grid axes and C_M = M / (q_inf ref_area moment_length), with
+        q_inf = 1/2. Coefficients are NaN without flow.ref_area; all NaN without walls."""
+        from .post.surface import loads, surface_data
+
+        walls = surface_data(self)
+        if not walls:
+            return np.full(len(self.FORCE_COLUMNS), np.nan)
+        fl = self.cfg.flow
+        F, M = loads(walls, self.gas.R, fl.moment_center)  # p_inf = rho R T = R
+        c = np.full(6, np.nan)
+        if fl.ref_area:
+            qa = 0.5 * fl.ref_area
+            drag, lift, side = self.force_axes()
+            c = np.array([F @ lift, F @ drag, F @ side, *M / fl.moment_length]) / qa
+        return np.array([*F, *c[:3], *M, *c[3:]])
+
+    def has_walls(self) -> bool:
+        return bool(wall_faces(self.subs))
+
+    def _log_forces(self, step: int | None = None) -> str:
+        """Append a row (step, time, FORCE_COLUMNS) to forces.dat; returns a summary for the log."""
         c = self.force_coefficients()
         path = self.out_dir / "forces.dat"
         new = not path.exists()
         self.out_dir.mkdir(parents=True, exist_ok=True)
         with open(path, "a") as fh:
             if new:
-                fh.write("# step time Fx Fy Fz CL CD  (forces on wall-modeled faces, nondimensional)\n")
-            fh.write(f"{self.step} {self.time:.10e} " + " ".join(f"{v:.10e}" for v in c) + "\n")
-        return f"  CL {c[3]:.5f} CD {c[4]:.5f}" if self.cfg.flow.ref_area else f"  F {c[0]:.4e} {c[1]:.4e}"
+                fh.write("# step time " + " ".join(self.FORCE_COLUMNS)
+                         + "  (all wall faces, nondimensional; moments about flow.moment_center; "
+                           "time 0 in steady runs)\n")
+            fh.write(f"{self.step if step is None else step} {self.time:.10e} "
+                     + " ".join(f"{v:.10e}" for v in c) + "\n")
+        return (f"  CL {c[3]:.5f} CD {c[4]:.5f} CM {c[10]:.5f}" if self.cfg.flow.ref_area
+                else f"  F {c[0]:.4e} {c[1]:.4e} {c[2]:.4e}")
 
     def _take_stats_sample(self) -> bool:
         r = self.cfg.run
@@ -385,6 +412,7 @@ class Solver:
                     extra = f"  forcing {self.integrator.forcing_history[-1][1]:.4e}"
                 if any(d.wm for d in self.integrator.data.values()):
                     extra += f"  u_tau(wm) {self.integrator.wall_friction_velocity():.5f}"
+                if self.has_walls():
                     extra += self._log_forces()
                 log.info("step %8d  t %.6e  dt %.3e  res(rho,rhoE) %.3e %.3e  %.3g Mcell-steps/s%s",
                          self.step, self.time, dt, res[0], res[4], ncell * n / el / 1e6, extra)
@@ -438,8 +466,13 @@ class Solver:
 
         if getattr(self, "implicit", None) is None:
             self.implicit = ImplicitSolver(self)
+        monitor = None
+        if self.has_walls():
+            if self.implicit.iteration == 0:  # fresh run: start a new force history
+                (self.out_dir / "forces.dat").unlink(missing_ok=True)
+            monitor = lambda: self._log_forces(step=self.implicit.iteration)  # noqa: E731
         converged = self.implicit.run(log_every=self.cfg.run.log_every,
-                                      history_file=self.out_dir / "convergence.dat")
+                                      history_file=self.out_dir / "convergence.dat", monitor=monitor)
         self.step = self.implicit.iteration
         log.info("steady solver %s after %d iterations (residual drop %.3e)",
                  "converged" if converged else "stopped", self.step,
@@ -497,22 +530,46 @@ class Solver:
                                                                 np.zeros(3)))
 
     def write_output(self, writer: SnapshotWriter | None = None) -> Path:
+        """Volume fields (volume_fields(cfg)) as flow_*.vtm and, with output.surface_fields and
+        walls, the surface fields as surface_*.vtm (one .pvd each)."""
         writer = writer or SnapshotWriter(self.out_dir)
         blocks = []
-        fields = self.cfg.output.fields
+        fields = volume_fields(self.cfg)
         for s in self.subs:
             prim = self.gas.primitives(self.interior(self.U[s.id].numpy()).astype(np.float64))
             data = {k: prim[k] for k in fields if k in prim}
             data["volume"] = self.interior(self.metrics[s.id].vol.numpy()).astype(np.float64)
             if "wall_distance" in fields:
                 data["wall_distance"] = self.interior(self.wall_distance().d[s.id].numpy()).astype(np.float64)
-            if self.turbulence is not None:
-                if "nut" in fields:
-                    data["nut"] = self.interior(self.turbulence.nut[s.id].numpy()).astype(np.float64)
-                if "mut" in fields:
-                    data["mut"] = self.interior(self.integrator.data[s.id].mut.numpy()).astype(np.float64)
+            if "nut" in fields and self.turbulence is not None:
+                data["nut"] = self.interior(self.turbulence.nut[s.id].numpy()).astype(np.float64)
+            if "mut" in fields:  # eddy viscosity: RANS model or SGS model, as of the last residual
+                data["mut"] = self.interior(self.integrator.data[s.id].mut.numpy()).astype(np.float64)
             blocks.append((f"block{s.parent}_part{s.id}", s.x, data))
-        return writer.write(self.step, self.time, blocks)
+        path = writer.write(self.step, self.time, blocks)
+        if self.cfg.output.surface_fields and self.has_walls():
+            self.write_surface()
+        return path
+
+    def write_surface(self) -> Path:
+        """Wall faces as 2D structured grids with output.surface_fields (post/surface.py), one
+        block per parent face (block{b}_{face}); ch only on isothermal walls."""
+        from .post.surface import stanton, surface_data
+
+        if self._surface_writer is None:
+            self._surface_writer = SnapshotWriter(self.out_dir, basename="surface")
+        q_inf = 0.5
+        blocks = []
+        for (b, f), wd in sorted(surface_data(self).items()):
+            x = self.parent_blocks[b]
+            ax = f // 2
+            nodes = np.take(x, 0 if f % 2 == 0 else x.shape[ax] - 1, axis=ax)[:, :, None, :]
+            avail = {"yplus": wd.yplus, "cf": wd.tau / q_inf, "cp": wd.cp, "p": wd.p, "T": wd.T, "q": wd.q}
+            if wd.isothermal:
+                avail["ch"] = stanton(self, wd)
+            data = {k: avail[k][:, :, None] for k in self.cfg.output.surface_fields if k in avail}
+            blocks.append((f"block{b}_{FACE_NAMES[f]}", nodes, data))
+        return self._surface_writer.write(self.step, self.time, blocks)
 
     def write_restart(self, path: str | Path) -> None:
         """State per parent block, the wall-model state (tau_w, q: the equilibrium model resumes

@@ -11,7 +11,11 @@ flow:
   temperature: 310.93      # 100 F
   ref_length: 275.8        # c_ref [in]
   beta: 2.5                # angle of attack [deg] in the x-z plane
+  lift_axis: z             # lift normal to the free stream in x-z (z up), side force along +y
   ref_area: 3.9093         # S_ref/2 = 297360 in^2 over c_ref^2 (half model)
+  # DPW moment reference point x = 1325.90 in, z = 177.95 in, over c_ref (y does not enter the
+  # pitching moment CMy, nose-up positive); moment length c_ref (= 1)
+  moment_center: [4.80747, 0.0, 0.645214]
 sgs: {model: none}
 wall_model: {type: none}
 numerics:
@@ -27,6 +31,8 @@ boundaries:
   - {patches: [BCWallViscousHeatFlux], type: wall}
   - {patches: [BCSymmetryPlane], type: slip}
   - {patches: [BCFarfield], type: farfield}
-run: {log_every: 10}
+run: {log_every: 10}         # residuals and forces.dat (F, CL, CD, CS, M, CMx, CMy, CMz) every 10 iterations
+# defaults: volume rho u v w p T mach + mut (RANS); surface_*.vtm on the walls with yplus, cf
+# (vector), cp (ch only on isothermal walls)
 output: {dir: out}
 parallel: {devices: [cpu], partitions: 1}

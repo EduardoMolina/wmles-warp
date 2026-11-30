@@ -313,8 +313,8 @@ def test_coarse_operators_and_restriction_are_partition_independent(tmp_path):
 
 def test_coarse_operator_is_the_operator_of_the_coarse_grid(tmp_path):
     """Nested TMR plate: with the fine state piecewise constant over the coarse cells, the first
-    coarse operator equals the operator of a solver on the 35x25 file at that state, with the same
-    CFL (so V/dtau is that of the coarse spectral radius)."""
+    coarse operator, as rediscretized before Multigrid.assemble replaces its V/dtau by the children's
+    sum, equals the operator of a solver on the 35x25 file at that state, with the same CFL."""
     rans = {"solve_precision": "float64"}
     ref = _tmr_plate(tmp_path / "c", PLATE_35, 1e5, "none", rans=rans)
     fine = _tmr_plate(tmp_path / "f", PLATE_69, 1e5, "none", rans={**rans, "multigrid": {"levels": 1}})
@@ -333,6 +333,7 @@ def test_coarse_operator_is_the_operator_of_the_coarse_grid(tmp_path):
                              for a, f in zip(ref.parent_states(), fine.mg_plan[0])])
     mg = Multigrid(ImplicitSolver(fine))
     mg.assemble(50.0)
+    mg.operators[1].assemble_operator(50.0)  # the rediscretized operator (coarse V/dtau)
     ref.integrator.rhs(0.0, 0)
     expect = ImplicitSolver(ref)
     expect.assemble(50.0)
@@ -386,3 +387,99 @@ def test_coarse_operators_relax_on_the_restricted_residual(tmp_path):
                 L.dq2.zero_()
             op.relax(40)
             assert _linear_residual(op) < 0.5, (cfl, op.s.level, _linear_residual(op))
+
+
+# ---- M4: the cycle -----------------------------------------------------------------------------
+
+
+def _mg_case(tmp_path, partitions, rans=None, dims=(17, 9, 11), numerics=None):
+    """The two-block box with the multigrid linear solver (1280 / 160 / 40 cells)."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    return _two_block_case(tmp_path, partitions, dims=dims, extra={
+        "sgs": {"model": "none"}, "wall_model": {"type": "none"}, "numerics": {"flux": "roe_muscl", **(numerics or {})},
+        "solver": {"mode": "rans"},
+        "rans": {"linear_solver": "multigrid", "multigrid": {"levels": 2}, **(rans or {})}})
+
+
+def _assembled(tmp_path, partitions, cfl, **kw):
+    s = _mg_case(tmp_path, partitions, **kw)
+    _set_fine_state(s)
+    s.integrator.rhs(0.0, 0)
+    imp = ImplicitSolver(s)
+    imp.assemble(cfl)
+    return s, imp
+
+
+def test_coarse_mass_term_is_galerkin(tmp_path):
+    """The coarse V/dtau is the sum of the children's (Galerkin mass term); the rest of the coarse
+    diagonal block is the rediscretized operator."""
+    s, imp = _assembled(tmp_path, 3, 10.0)
+    mg = imp.mg
+    get = lambda op, k: _assemble_parent(op.s, {i: getattr(L, k) for i, L in op.lines.items()})  # noqa: E731
+    dts = [get(op, "dts") for op in mg.operators]
+    D = [get(op, "D") for op in mg.operators]
+    eye = np.eye(5)
+    for lev, op in enumerate(mg.operators[1:], start=1):
+        f = mg.operators[lev - 1].s.mg_plan[0]
+        op.assemble_operator(10.0)  # the coarse cell's own V/dtau
+        raw, Draw = get(op, "dts"), get(op, "D")
+        for b in range(len(raw)):
+            np.testing.assert_allclose(dts[lev][b], _block_sum(dts[lev - 1][b], f[b]), rtol=1e-6)
+            assert np.all(dts[lev][b] > 1.5 * raw[b])  # about twice the coarse cell's own value
+            np.testing.assert_allclose(D[lev][b] - dts[lev][b][..., None, None] * eye,
+                                       Draw[b] - raw[b][..., None, None] * eye,
+                                       rtol=0, atol=1e-5 * np.abs(Draw[b]).max())
+
+
+def test_cycle_converges_where_lines_stall_and_is_partition_independent(tmp_path):
+    """V(2,2) cycles reduce the linear residual at low and high CFL (line relaxation alone stalls at
+    high CFL); a cycle is bitwise the same for 1 and 4 partitions; W cycles too."""
+    for cfl, target in ((10.0, 1e-3), (1e4, 5e-2)):
+        s, imp = _assembled(tmp_path / f"c{cfl:g}", 1, cfl)
+        imp.relax(sweeps=16)
+        lines = _linear_residual(imp)
+        for L in imp.lines.values():
+            L.dq.zero_()
+            L.dq2.zero_()
+        res = []
+        for _ in range(4):
+            imp.mg.cycle(0)
+            res.append(_linear_residual(imp))
+        assert res[-1] < target and all(b < a for a, b in zip(res, res[1:])), (cfl, res)
+        if cfl > 100:
+            assert lines > 0.2 > res[0], (lines, res)
+    for cycle in ("V", "W"):
+        dq = []
+        for parts in (1, 4):
+            s, imp = _assembled(tmp_path / f"p{parts}{cycle}", parts, 1e3, rans={"multigrid": {"levels": 2,
+                                                                                               "cycle": cycle}})
+            imp.mg.cycle(0)
+            dq.append(_assemble_parent(s, {i: L.dq for i, L in imp.lines.items()}))
+        assert all(np.array_equal(a, b) for a, b in zip(*dq))
+
+
+def test_multigrid_solver_and_preconditioner_converge(tmp_path):
+    """On the laminar box (an outer iteration that defect correction converges slowly), FGMRES with
+    the multigrid preconditioner converges to 1e-6, with the line preconditioner it does not (the
+    cycle couples the cells across the lines); the multigrid linear solver takes one cycle per
+    iteration; the config rules."""
+    drop = {}
+    for name, rans in (("lines", {}), ("mg", {"preconditioner": "multigrid"})):
+        s = _mg_case(tmp_path / name, 2, rans={"linear_solver": "fgmres", "max_iterations": 300, "tolerance": 1e-6,
+                                               "cfl_max": 1e3, **rans})
+        _set_fine_state(s)
+        conv = s.run_steady()
+        drop[name] = s.implicit.history[-1][2] / s.implicit.res0
+        assert conv == (name == "mg"), (name, drop)
+    assert drop["lines"] > 1e-4
+    s = _mg_case(tmp_path / "solver", 2, rans={"max_iterations": 30})
+    _set_fine_state(s)
+    s.run_steady()
+    h = s.implicit.history
+    assert s.implicit.mg is not None and all(x[5] == 1 for x in h) and h[-1][2] < 1e-2 * h[0][2]
+    base = {"grid": {"file": "x"}, "flow": {"mach": 0.2, "reynolds": 1.0, "temperature": 300.0},
+            "sgs": {"model": "none"}, "wall_model": {"type": "none"}, "solver": {"mode": "rans"}}
+    for rans in ({"linear_solver": "multigrid"}, {"preconditioner": "multigrid", "multigrid": {"levels": 2}},
+                 {"linear_solver": "multigrid", "multigrid": {"levels": 2, "cycle": "F"}}):
+        with pytest.raises(ConfigError):
+            config_from_dict({**base, "rans": rans})

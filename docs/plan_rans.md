@@ -23,7 +23,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R1 | Pseudo-time implicit core (mixed-precision defect correction, line relaxation) | done (laminar; branch `rans-r0`) |
 | R2 | Dissipative steady residual, then the SA model (negative-SA) | done (branch `rans-r2`) |
 | R3 | TMR verification: flat plate (2DZP), coflowing jet (2DCJ), bump (2DB), then NACA 0012 | in progress (branch `rans-r3`): TMR open BCs, unlimited κ-MUSCL; 2DZP, 2DB, 2DCJ, NACA 0012 α = 10° done (2DB ~0.5 % offsets open) |
-| R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels, M2 transfers and M3 coarse operators done, M4 (V-cycle) and M5 next |
+| R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels, M2 transfers, M3 coarse operators and M4 cycle (linear solver and FGMRES preconditioner) done, M5 (measurements) next |
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | not started |
 | R6 | Dual-time stepping (URANS) | not started |
 | R7 | DDES / IDDES | not started |
@@ -578,14 +578,50 @@ increment below).
       the 60–80 B assumed in R5. L1's blocks are small, so ghost layers dominate the padded coarse
       arrays; with large blocks it tends to ~100 B (1/7 of ~680 B per cell, of which the line
       solver's D, L, U and Thomas G are 400 B). Unpadded line blocks are the obvious saving.
-  - **M4. V-cycle.**
-    - ν₁ fine line sweeps, then the linear residual with `k_apply`, then restrict and recurse.
-      The coarsest level runs many sweeps. Then prolong and run ν₂ sweeps.
-    - Options: `rans.preconditioner: lines | multigrid` (for `FGMRES.precondition`) and
-      `rans.linear_solver: multigrid` (in place of `relax()`).
-    - With SA the preconditioner stays block diagonal: mean flow MG, and fine-level ν̃ line
-      solves. Scalar MG for ν̃ only if ν̃ limits convergence.
-    - `rans.multigrid` config: levels, ν₁/ν₂, coarsest sweeps, V/W cycle.
+  - **M4. Cycle (done, `Multigrid.cycle` in
+    [numerics/multigrid.py](../src/wmles_wrap/numerics/multigrid.py)).**
+    - `rans.multigrid.pre_sweeps` (ν₁, 2) fine line sweeps, then the linear residual rhs − A dq
+      (`k_linres`, which shares `apply_at` with `k_apply`, written into the lines' Thomas
+      scratch `Y`, so no storage is added), restricted to the next level's rhs. The coarse
+      correction starts from zero and is recursive (once for `cycle: V`, twice for `W`); it is
+      prolonged and added, with a halo exchange, then `post_sweeps` (ν₂, 2) sweeps. The coarsest
+      level takes `coarse_sweeps` (20). Fixed sweep counts and sub-block-local transfers make it a
+      fixed linear operator, bitwise partition-independent (tested for V and W, 1 vs 4 partitions).
+    - Options: `rans.linear_solver: multigrid` (`rans.multigrid.cycles` cycles from zero in place
+      of `relax()`; SA stays segregated with its line solves) and `rans.preconditioner: multigrid`
+      with `fgmres` (one cycle per Krylov vector for the mean flow, ν̃ line sweeps: block diagonal).
+      Both need `multigrid.levels` ≥ 1. `ImplicitSolver.assemble` reassembles the coarse operators
+      with every fine assembly, so also at each CFL back-off.
+    - **Coarse pseudo-time term = Galerkin.** The coarse V/dτ is the sum of the children's
+      (P^T (V/dτ) P of a mass term), not the coarse cell's own, which is about half of it (faces
+      4×, volume 8×). With the coarse cell's own value the coarse correction overshoots smooth
+      errors by up to 2× where V/dτ dominates, and the cycle stagnates: two-block box, CFL 10, 6.6e-3
+      after 4 V(2,2) cycles; with the sum, 1.2e-5. The fluxes stay rediscretized.
+    - Two-block box (10 240 / 1280 / 160 / 40 cells), linear residual after 4 V(2,2) cycles: CFL 10
+      1.2e-5, CFL 1e3 8.0e-3, CFL 1e5 1.0e-2, about 3× per cycle at high CFL. Line relaxation alone
+      stalls at high CFL (0.37 after 8 sweeps, 0.53 after 16 at CFL 1e3).
+    - On the laminar box, defect correction converges slowly whatever the linear solver: relax and the
+      multigrid solver both reach ~5e-4 in 300 iterations. FGMRES with the line preconditioner
+      reaches 2e-4 in 400; with the multigrid preconditioner it converges to 1e-6 in 252 iterations.
+      The cycle couples the cells across the lines.
+    - **2DZP SA (CPU), iterations at levels 3 / 2 / 1 (3264 / 13 056 / 52 224 cells), 5 levels
+      requested:**
+
+      | Linear solver | L3 | L2 | L1 | L1 time |
+      |---|---|---|---|---|
+      | relax (adaptive, ≤ 128 sweeps) | 244 | 246 | 339 | 370 s |
+      | multigrid, 1 V(2,2) per iteration | 249 | 244 | 263 | 54 s |
+      | FGMRES + lines | 90 | 126 | 213 | 624 s |
+      | FGMRES + multigrid | 75 | 99 | 148 | 152 s |
+
+      All give the same C_f and C_D. The multigrid solver's count is nearly grid-independent (1.08×
+      from L2 to L1) and it is the fastest on L1 (6.9× relax). FGMRES + multigrid grows 1.3× and 1.5×
+      per refinement (lines: 1.4×, 1.7×).
+    - CRM L1 (22 blocks, 638 976 / 79 872 / 9984 / 1248 cells, `cfl_max` 200, CPU): the multigrid
+      solver reaches a 2.7e-5 drop in 60 iterations (177 s) with no CFL retries; relax took 300
+      iterations to 1.6e-5 (R4, "CRM L1 start-up"). C_L 0.568, C_D 0.0349 at iteration 60.
+    - `gpu_check.py` now also times a cycle and the outer iterations with the multigrid solver and
+      with FGMRES + multigrid, and checks the multigrid solver for races.
   - **M5. Measurements.**
     - Iterations and CPU time vs grid level on 2DZP, 2DB and NACA 0012, for relax, JFNK + lines
       and JFNK + MG.

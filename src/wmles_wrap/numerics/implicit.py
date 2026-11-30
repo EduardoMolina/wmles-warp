@@ -492,8 +492,8 @@ def implicit_kernels(mp: MixedPrecision):
         Up[idx[0], idx[1], idx[2]] = up_b
         dts[idx[0], idx[1], idx[2]] = dsc
 
-    @wp.kernel(module="unique")
-    def k_apply(
+    @wp.func
+    def apply_at(
         W: wp.array3d(dtype=rv5),
         mut: wp.array3d(dtype=rs),
         Si: wp.array3d(dtype=rv3),
@@ -510,11 +510,10 @@ def implicit_kernels(mp: MixedPrecision):
         Lo: wp.array3d(dtype=m55),
         Up: wp.array3d(dtype=m55),
         x: wp.array3d(dtype=v5),
-        y: wp.array3d(dtype=v5),
+        idx: wp.vec3i,
     ):
-        """y = A x with the operator that k_line relaxes (x needs current interface ghosts)."""
-        a0, b0, c0 = wp.tid()
-        idx = wp.vec3i(a0 + ng, b0 + ng, c0 + ng)
+        """(A x) at padded cell idx, with the operator that k_line relaxes (x needs current
+        interface ghosts)."""
         Wi = to_s5(W[idx[0], idx[1], idx[2]])
         Vi = s(vol[idx[0], idx[1], idx[2]])
         r = D[idx[0], idx[1], idx[2]] * x[idx[0], idx[1], idx[2]]
@@ -540,7 +539,59 @@ def implicit_kernels(mp: MixedPrecision):
                     mf = half * s(mut[idx[0], idx[1], idx[2]] + mut[nb[0], nb[1], nb[2]])
                     K = visc_K(Wi, Wj, S, Vi, Vj, mf, p)
                     r = r + off_vec(Wi, Wj, S, K, xj, jc, p)
-        y[idx[0], idx[1], idx[2]] = r
+        return r
+
+    @wp.kernel(module="unique")
+    def k_apply(
+        W: wp.array3d(dtype=rv5),
+        mut: wp.array3d(dtype=rs),
+        Si: wp.array3d(dtype=rv3),
+        Sj: wp.array3d(dtype=rv3),
+        Sk: wp.array3d(dtype=rv3),
+        vol: wp.array3d(dtype=rs),
+        ng: int,
+        nc: wp.vec3i,
+        la: int,
+        fcode: wp.array(dtype=int),
+        p: Params,
+        jc: v4,
+        D: wp.array3d(dtype=m55),
+        Lo: wp.array3d(dtype=m55),
+        Up: wp.array3d(dtype=m55),
+        x: wp.array3d(dtype=v5),
+        y: wp.array3d(dtype=v5),
+    ):
+        """y = A x with the operator that k_line relaxes (x needs current interface ghosts)."""
+        a0, b0, c0 = wp.tid()
+        idx = wp.vec3i(a0 + ng, b0 + ng, c0 + ng)
+        y[idx[0], idx[1], idx[2]] = apply_at(W, mut, Si, Sj, Sk, vol, ng, nc, la, fcode, p, jc, D, Lo, Up, x, idx)
+
+    @wp.kernel(module="unique")
+    def k_linres(
+        W: wp.array3d(dtype=rv5),
+        mut: wp.array3d(dtype=rs),
+        Si: wp.array3d(dtype=rv3),
+        Sj: wp.array3d(dtype=rv3),
+        Sk: wp.array3d(dtype=rv3),
+        vol: wp.array3d(dtype=rs),
+        ng: int,
+        nc: wp.vec3i,
+        la: int,
+        fcode: wp.array(dtype=int),
+        p: Params,
+        jc: v4,
+        D: wp.array3d(dtype=m55),
+        Lo: wp.array3d(dtype=m55),
+        Up: wp.array3d(dtype=m55),
+        rhs: wp.array3d(dtype=v5),
+        x: wp.array3d(dtype=v5),
+        y: wp.array3d(dtype=v5),
+    ):
+        """y = rhs - A x, the linear residual (multigrid; x needs current interface ghosts)."""
+        a0, b0, c0 = wp.tid()
+        idx = wp.vec3i(a0 + ng, b0 + ng, c0 + ng)
+        y[idx[0], idx[1], idx[2]] = rhs[idx[0], idx[1], idx[2]] - apply_at(W, mut, Si, Sj, Sk, vol, ng, nc, la, fcode,
+                                                                          p, jc, D, Lo, Up, x, idx)
 
     @wp.kernel(module="unique")
     def k_line(
@@ -646,7 +697,7 @@ def implicit_kernels(mp: MixedPrecision):
         i = wp.tid()
         J[i] = wall_jac(to_s5(W[i]), to_s3(S[i]), p)
 
-    return k_assemble, k_line, k_update, k_apply, k_wall_jac
+    return k_assemble, k_line, k_update, k_apply, k_wall_jac, k_linres
 
 
 @kernel_factory
@@ -737,7 +788,8 @@ class ImplicitSolver:
         self.s = solver
         self.cfg = solver.cfg.rans
         self.mp = get_mixed(solver.prec.name, self.cfg.solve_precision)
-        self.k_assemble, self.k_line, self.k_update, self.k_apply, self.k_wall_jac = implicit_kernels(self.mp)
+        (self.k_assemble, self.k_line, self.k_update, self.k_apply, self.k_wall_jac,
+         self.k_linres) = implicit_kernels(self.mp)
         self.k_rhs, _ = mixed_kernels(self.mp)
         self.k_bad5, self.k_bad1 = check_kernels(self.mp)
         # CFL cap after a non-finite linear correction (retried at a tenth of the CFL); it doubles
@@ -773,6 +825,14 @@ class ImplicitSolver:
             from .krylov import FGMRES
 
             self.krylov = FGMRES(self)
+        # geometric linear multigrid (numerics/multigrid.py) as the linear solver or the FGMRES
+        # preconditioner; its coarse operators are reassembled with every fine assembly
+        self.mg = None
+        if krylov and (self.cfg.linear_solver == "multigrid" or self.krylov is not None
+                       and self.cfg.preconditioner == "multigrid"):
+            from .multigrid import Multigrid
+
+            self.mg = Multigrid(self)
         self.last_linear = 0
 
     # ---- one outer iteration ---------------------------------------------------------------
@@ -790,11 +850,24 @@ class ImplicitSolver:
         return float(f"{val:.4g}")
 
     def assemble(self, cfl: float) -> None:
-        """Jacobian blocks and rhs = R from the primitives/residual of the last ``Integrator.rhs``."""
+        """Jacobian blocks and rhs = R from the primitives/residual of the last ``Integrator.rhs``
+        (and the multigrid coarse operators, if used)."""
         self.assemble_operator(cfl)
         for sid, d in self.I.data.items():
             wp.launch(self.k_rhs, dim=d.sub.nc, inputs=[d.R, self.s.ng], outputs=[self.lines[sid].rhs],
                       device=d.sub.device)
+        if self.mg is not None:
+            self.mg.assemble(cfl)
+
+    def solve_multigrid(self) -> int:
+        """rans.multigrid.cycles multigrid cycles from dq = 0 on the assembled system. Returns the
+        number of cycles."""
+        n = self.cfg.multigrid.cycles
+        sweeps = 0
+        for _ in range(n):
+            sweeps += self.mg.cycle(0)
+        self.last_sweeps = sweeps
+        return n
 
     def assemble_operator(self, cfl: float) -> None:
         """The blocks D, Lo, Up and V/dtau from the current W and mu_t (with ghosts); zeroes the
@@ -900,6 +973,8 @@ class ImplicitSolver:
                 self.turb.assemble(cfl)
             if self.krylov is not None:
                 self.last_linear = self.krylov.solve()
+            elif self.mg is not None:
+                self.last_linear = self.solve_multigrid()
             else:
                 self.last_linear = self.relax()
             if not (self._nonfinite() or (coupled and self._nonfinite(turb=True))):
@@ -952,6 +1027,8 @@ class ImplicitSolver:
                     kr = self.krylov
                     extra += (f"  krylov {kr.iterations} ({kr.drop:.2e}, {kr.sweeps} sweeps"
                               + (", stalled)" if kr.stalled else ")"))
+                elif self.mg is not None:
+                    extra += f"  mg cycles {self.last_linear} ({self.last_sweeps} fine sweeps)"
                 else:
                     extra += f"  sweeps {self.last_linear}"
                 if monitor is not None:

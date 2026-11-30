@@ -17,8 +17,12 @@ sub-block, on the same device, so no transfer crosses a sub-block or a device.
 
 **Coarse operators** (``Multigrid.assemble``): every level is rediscretized, i.e. the first-order
 operator of ``numerics/implicit.py`` is assembled on the coarse grid from the restricted state, with
-the coarse metrics, at the same CFL (V/dtau from the coarse spectral radius). Rediscretization gets
-the viscous scaling with the cell size right, which agglomerating the fine blocks would not.
+the coarse metrics. Rediscretization gets the viscous scaling with the cell size right, which
+agglomerating the fine blocks would not. The pseudo-time term is the exception: a mass term, whose
+Galerkin coarse operator P^T (V/dtau) P is the sum of the children's V/dtau. The coarse cell's own
+V/dtau (from its spectral radius at the same CFL) is about half of that (faces 4x, volume 8x), so
+the coarse correction would overshoot smooth errors by up to 2x where V/dtau dominates (low CFL)
+and the cycle stagnates (two-block box, CFL 10: 6.6e-3 after 4 V-cycles); it is replaced by the sum.
 
 The vectors (residuals, corrections) are padded vec5 arrays per sub-block in the solve precision, as
 the implicit solver's ``rhs`` and ``dq``; only their interior cells are read and written, and the
@@ -100,7 +104,28 @@ def transfer_kernels(mp: MixedPrecision):
             gi = cell(axis, g, t1, t2)
             mut[gi[0], gi[1], gi[2]] = val
 
-    return k_restrict, k_prolong_add, k_restrict_state, k_mut_ghost
+    s, m55 = mp.solve.scalar, mp.solve.mat55
+
+    @wp.kernel(module="unique")
+    def k_galerkin_dts(dts: wp.array3d(dtype=s), ng: int, f: wp.vec3i, D: wp.array3d(dtype=m55),
+                       dtsc: wp.array3d(dtype=s)):
+        """Coarse V/dtau := sum of the children's (the Galerkin P^T (V/dtau) P of the mass term),
+        replacing the coarse cell's own value in its diagonal block (launched over the coarse interior)."""
+        i, j, k = wp.tid()
+        acc = s(0.0)
+        for a in range(f[0]):
+            for b in range(f[1]):
+                for c in range(f[2]):
+                    acc = acc + dts[ng + f[0] * i + a, ng + f[1] * j + b, ng + f[2] * k + c]
+        ci, cj, ck = ng + i, ng + j, ng + k
+        d = acc - dtsc[ci, cj, ck]
+        Dc = D[ci, cj, ck]
+        for q in range(5):
+            Dc[q, q] = Dc[q, q] + d
+        D[ci, cj, ck] = Dc
+        dtsc[ci, cj, ck] = acc
+
+    return k_restrict, k_prolong_add, k_restrict_state, k_mut_ghost, k_galerkin_dts
 
 
 class Transfer:
@@ -111,7 +136,8 @@ class Transfer:
             raise ValueError(f"level {coarse.level} is not the next coarser level of level {fine.level}")
         self.fine, self.coarse = fine, coarse
         self.mp = get_mixed(fine.prec.name, fine.cfg.rans.solve_precision)
-        self.k_restrict, self.k_prolong_add, self.k_restrict_state, self.k_mut_ghost = transfer_kernels(self.mp)
+        (self.k_restrict, self.k_prolong_add, self.k_restrict_state, self.k_mut_ghost,
+         self.k_galerkin_dts) = transfer_kernels(self.mp)
         self.factor = {sb.id: wp.vec3i(*fine.mg_plan[0][sb.parent]) for sb in fine.subs}
 
     def restrict(self, x: dict, xc: dict) -> None:
@@ -149,6 +175,14 @@ class Transfer:
                           device=d.sub.device)
         c.halo.exchange(mut, stages=(1, 2))
 
+    def galerkin_dts(self, fine_op, coarse_op) -> None:
+        """Coarse operator's V/dtau := the sum of the fine children's (after its assembly)."""
+        ng = self.fine.ng
+        for sb in self.coarse.subs:
+            Lf, Lc = fine_op.lines[sb.id], coarse_op.lines[sb.id]
+            wp.launch(self.k_galerkin_dts, dim=sb.nc, inputs=[Lf.dts, ng, self.factor[sb.id]],
+                      outputs=[Lc.D, Lc.dts], device=sb.device)
+
 
 class Multigrid:
     """The levels of the preconditioner below a fine ``ImplicitSolver``: one ``ImplicitSolver`` per
@@ -160,11 +194,49 @@ class Multigrid:
         solvers = [fine.s, *fine.s.coarse_levels()]
         self.operators = [fine, *(ImplicitSolver(c, krylov=False) for c in solvers[1:])]
         self.transfers = [Transfer(a, b) for a, b in zip(solvers[:-1], solvers[1:])]
+        self.cfg = fine.cfg.multigrid
 
     def assemble(self, cfl: float) -> None:
         """Coarse states and operators at ``cfl`` from the fine U and the mu_t of the last
         ``Integrator.rhs``, finest first. The fine operator is the caller's (``assemble``); the
         coarse right-hand sides are set by the cycle."""
-        for tr, op in zip(self.transfers, self.operators[1:]):
+        for tr, fine, op in zip(self.transfers, self.operators[:-1], self.operators[1:]):
             tr.restrict_state()
             op.assemble_operator(cfl)
+            tr.galerkin_dts(fine, op)
+
+    def residual(self, op) -> None:
+        """Linear residual rhs - A dq of the operator ``op`` into its lines' ``Y`` arrays (the Thomas
+        scratch of k_line, free between line sweeps: no extra storage)."""
+        s, ng = op.s, op.s.ng
+        for sid, d in op.I.data.items():
+            L, m = op.lines[sid], s.metrics[sid]
+            wp.launch(op.k_linres, dim=d.sub.nc,
+                      inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, op.I.params,
+                              op.jc, L.D, L.Lo, L.Up, L.rhs, L.dq],
+                      outputs=[L.Y], device=d.sub.device)
+
+    def cycle(self, level: int = 0) -> int:
+        """One V- or W-cycle (rans.multigrid.cycle) on the assembled system of ``operators[level]``
+        (right-hand side ``lines[*].rhs``), improving the correction ``lines[*].dq`` in place:
+        pre_sweeps line sweeps, the linear residual restricted to the next level, the coarse
+        correction (from zero; once for V, twice for W) prolonged and added, post_sweeps sweeps; the
+        coarsest level takes coarse_sweeps sweeps. Fixed sweep counts and sub-block-local transfers:
+        a fixed linear operator, bitwise independent of the partitioning. ``dq`` must have current
+        interface ghosts (zero is fine); it leaves with them. Returns the sweeps on ``level``."""
+        c = self.cfg
+        op = self.operators[level]
+        if level == len(self.operators) - 1:
+            return op.relax(sweeps=c.coarse_sweeps)
+        n = op.relax(sweeps=c.pre_sweeps)
+        coarse, tr = self.operators[level + 1], self.transfers[level]
+        self.residual(op)
+        tr.restrict({sid: L.Y for sid, L in op.lines.items()}, {sid: L.rhs for sid, L in coarse.lines.items()})
+        for L in coarse.lines.values():
+            L.dq.zero_()
+            L.dq2.zero_()
+        for _ in range(1 if c.cycle == "V" else 2):
+            self.cycle(level + 1)
+        tr.prolong_add({sid: L.dq for sid, L in coarse.lines.items()}, {sid: L.dq for sid, L in op.lines.items()})
+        op.s.halo.exchange({sid: L.dq for sid, L in op.lines.items()}, stages=(0,))
+        return n + op.relax(sweeps=c.post_sweeps)

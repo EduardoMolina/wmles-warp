@@ -206,6 +206,16 @@ class MultigridCfg:
     levels: int = 0
     # an axis is halved only while the half keeps at least this many cells (and the ghost layers)
     min_cells: int = 2
+    # cycle (rans.linear_solver: multigrid, or rans.preconditioner: multigrid with fgmres): line
+    # sweeps before and after the coarse-grid correction on every level but the coarsest, sweeps on
+    # the coarsest level (one thread per line: a coarse sweep costs ~ the line length, so the
+    # coarsest level should be deep), V or W cycle, cycles per outer iteration (linear_solver:
+    # multigrid; the preconditioner applies one)
+    pre_sweeps: int = 2
+    post_sweeps: int = 2
+    coarse_sweeps: int = 20
+    cycle: str = "V"
+    cycles: int = 1
 
 
 @dataclass
@@ -239,9 +249,13 @@ class RansCfg:
     # acoustic waves and of the entropy/shear waves
     jacobian_entropy_fix: float = 0.2
     jacobian_entropy_fix_linear: float = 0.05
-    # linear solver per outer iteration (numerics/krylov.py): relax = line relaxation only (defect
-    # correction) | fgmres = FGMRES preconditioned by line sweeps
+    # linear solver per outer iteration: relax = line relaxation only (defect correction) | fgmres =
+    # FGMRES (numerics/krylov.py) | multigrid = rans.multigrid.cycles cycles of the geometric linear
+    # multigrid (numerics/multigrid.py) in place of the line relaxation
     linear_solver: str = "relax"
+    # fgmres preconditioner for the mean flow: lines (rans.krylov_sweeps line sweeps) | multigrid
+    # (one cycle); nu tilde always takes line sweeps
+    preconditioner: str = "lines"
     # fgmres: jfnk = Jacobian-free product with the full residual (inexact Newton) | operator = the
     # approximate first-order operator (only accelerates the inner solve)
     krylov_matvec: str = "jfnk"
@@ -460,7 +474,17 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("rans.jacobian_entropy_fix(_linear) must be >= 0")
     if cfg.rans.implicit_dissipation < 0:
         raise ConfigError("rans.implicit_dissipation must be >= 0")
-    choice(cfg.rans.linear_solver, ("relax", "fgmres"), "rans.linear_solver")
+    choice(cfg.rans.linear_solver, ("relax", "fgmres", "multigrid"), "rans.linear_solver")
+    choice(cfg.rans.preconditioner, ("lines", "multigrid"), "rans.preconditioner")
+    mgc = cfg.rans.multigrid
+    if cfg.rans.preconditioner == "multigrid" and cfg.rans.linear_solver != "fgmres":
+        raise ConfigError("rans.preconditioner: multigrid needs rans.linear_solver: fgmres "
+                          "(or use rans.linear_solver: multigrid)")
+    if (cfg.rans.linear_solver == "multigrid" or cfg.rans.preconditioner == "multigrid") and mgc.levels < 1:
+        raise ConfigError("multigrid linear solver/preconditioner needs rans.multigrid.levels >= 1")
+    choice(mgc.cycle, ("V", "W"), "rans.multigrid.cycle")
+    if min(mgc.pre_sweeps, mgc.post_sweeps) < 0 or mgc.coarse_sweeps < 1 or mgc.cycles < 1:
+        raise ConfigError("rans.multigrid: need pre_sweeps, post_sweeps >= 0, coarse_sweeps >= 1, cycles >= 1")
     choice(cfg.rans.krylov_matvec, ("jfnk", "operator"), "rans.krylov_matvec")
     if cfg.rans.krylov_restart < 1 or cfg.rans.krylov_sweeps < 0:
         raise ConfigError("rans.krylov_restart must be >= 1 and rans.krylov_sweeps >= 0")

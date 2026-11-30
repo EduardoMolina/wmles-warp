@@ -9,7 +9,8 @@ the linear residual.
   segregated SA step cannot follow Newton-size mean-flow corrections (TMR 2DZP stalled at a 2e-3
   drop), so nu tilde joins the Krylov vectors and its update is taken from the same solve.
 - **Preconditioner:** the line relaxations of the approximate first-order operators, block
-  diagonal in (Q, nu tilde): ``ImplicitSolver.relax`` and ``SAModel.relax`` from zero,
+  diagonal in (Q, nu tilde): ``ImplicitSolver.relax`` (or, with ``rans.preconditioner:
+  multigrid``, one cycle of ``numerics/multigrid.py`` for the mean flow) and ``SAModel.relax`` from zero,
   ``rans.krylov_sweeps`` sweeps each (0 = their adaptive rule; the preconditioner then changes
   between applications, hence the flexible variant). It hardly couples cells across the lines, so
   slow modes along the other directions need many Krylov vectors. If a cycle reduces the linear
@@ -285,9 +286,12 @@ class FGMRES:
             wp.copy(L.rhs, self.ws[sid]["V"][j])
             L.dq.zero_()
             L.dq2.zero_()
-        self.sweeps += imp.relax(sweeps=sw)
+        if imp.mg is not None:  # rans.preconditioner: multigrid (one cycle, a fixed linear operator)
+            self.sweeps += imp.mg.cycle(0)
+        else:
+            self.sweeps += imp.relax(sweeps=sw)
         for sid, L in imp.lines.items():
-            wp.copy(self.ws[sid]["Z"][j], L.dq)  # with interface ghosts (exchanged by relax)
+            wp.copy(self.ws[sid]["Z"][j], L.dq)  # with interface ghosts (exchanged by relax / the cycle)
         if self.coupled:
             t = self.turb
             for sid, w in self.ws.items():

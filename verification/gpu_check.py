@@ -3,10 +3,12 @@
 1. correct  : TMR 2DZP SA, converged with relax and with FGMRES on the device and on the CPU: both
               must converge to the same C_f(0.97) and C_D (needs the 2DZP *.p3dfmt grids in
               cases/tmr/2DZP/, git-ignored).
-2. race     : a small 3D box run twice and with 1 and 4 partitions on the device must give the same
-              bits (the CPU build runs kernels serially, so the tests cannot see a data race), also
-              for the multigrid coarse operators; device vs CPU differences are reported.
-3. timing   : the pieces of an outer iteration and of the multigrid levels on an n^3 box, FP64
+2. race     : a small 3D box (relax, FGMRES, multigrid) run twice and with 1 and 4 partitions on
+              the device must give the same bits (the CPU build runs kernels serially, so the tests
+              cannot see a data race), also for the multigrid coarse operators; device vs CPU
+              differences are reported.
+3. timing   : the pieces of an outer iteration and of the multigrid levels, a multigrid cycle and
+              outer iterations with it (linear solver, FGMRES preconditioner) on an n^3 box, FP64
               residual / FP32 solve, and the line sweeps again with an FP32 residual (W and metrics
               then need no FP64 -> FP32 conversion inside the sweeps).
 4. memory   : device memory in use per cell.
@@ -150,7 +152,7 @@ def _coarse_operators(tmp, n, device, partitions):
 
 def check_race(tmp: Path, device: str, cpu: bool, n: int = 32, iterations: int = 10) -> dict:
     out, ok = {}, True
-    for solver in ("relax", "fgmres"):
+    for solver in ("relax", "fgmres", "multigrid"):
         a = _iterate(tmp, n, device, 1, solver, iterations)
         for name, b in (("repeat", _iterate(tmp, n, device, 1, solver, iterations)),
                         ("4 partitions", _iterate(tmp, n, device, 4, solver, iterations))):
@@ -296,6 +298,27 @@ def _timing_fp64(tmp: Path, device: str, n: int, reps: int) -> tuple[dict, dict,
         T(f"level {lev}: line sweep", lambda: op.relax(sweeps=1), ncells=nc)
         T(f"level {lev}: linear residual (apply)", lambda: _apply(op, out), ncells=nc)
         del out
+
+    # the cycle (M4) and outer iterations with it: the multigrid linear solver, FGMRES + multigrid
+    c = cfg.multigrid
+    imp.assemble(100.0)
+    mg.assemble(100.0)
+    T(f"multigrid {c.cycle}({c.pre_sweeps},{c.post_sweeps}) cycle, {c.coarse_sweeps} coarse sweeps",
+      lambda: mg.cycle(0))
+    imp.mg = mg
+    for solver in ("multigrid", "fgmres + multigrid"):
+        imp.krylov = None if solver == "multigrid" else kr
+        counts = []
+
+        def step():
+            imp.iterate()
+            counts.append(imp.last_linear)
+
+        T(f"outer iteration ({solver})", step, reps=3)
+        what = "cycles" if solver == "multigrid" else "Krylov vectors"
+        T.data[f"outer iteration ({solver})"][what] = counts[1:]
+        print(f"    {what} per iteration: {counts[1:]}")
+    imp.mg, imp.krylov = None, kr
 
     gc.collect()
     total = mem_used(device)

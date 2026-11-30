@@ -450,21 +450,53 @@ increment below).
   lines on the host in parent-block order, so the residual norms are also bitwise
   partition-independent now. A test checks that an iteration reads back at most m + 1 values per
   line. 2DZP iteration counts, C_f and C_D are unchanged.
-- *Done: [verification/gpu_check.py](../verification/gpu_check.py)*, to run on one GPU (CPU smoke
-  test passes; **not yet run on a GPU**): converged 2DZP against the CPU; repeatability and 1 vs 4
-  partitions bit for bit (the CPU build runs kernels serially and cannot show data races); timings
-  of each piece of an outer iteration and of the multigrid levels; line sweeps with FP64 vs FP32
-  inputs; device memory per cell.
+- *Done: [verification/gpu_check.py](../verification/gpu_check.py)*, run on one GPU: converged 2DZP
+  against the CPU; repeatability and 1 vs 4 partitions bit for bit (the CPU build runs kernels
+  serially and cannot show data races); timings of each piece of an outer iteration and of the
+  multigrid levels; line sweeps with FP64 vs FP32 inputs; device memory per cell.
 - *Memory, measured on the CPU* (allocated arrays, one 393k-cell block, SA): FP64 residual 1205
   B/cell with relax, 1945 with JFNK (m = 10), 2087 with JFNK and the multigrid levels; FP32 residual
   908 / 1591 / 1713. This is up to 3× the ~700 B/cell assumed in R5.
-- *Open, to be decided from the GPU timings:* FP32 copies of W and metrics for the sweeps (they now
-  convert FP64 inputs in every sweep), the depth of the multigrid hierarchy (one thread per line
-  leaves coarse levels with little parallelism) and the M4 sweep counts.
+- *First GPU run: g5, A10G, Warp 1.19* ([results/gpu_check_cuda0.json](../verification/results/gpu_check_cuda0.json);
+  timings on a 128³ box, 2.1 M cells, SA, FP64 residual / FP32 solve, lines of 128 cells).
+  - *Correct.* 2DZP levels 3, 2, 1 converge on the device. With relax the C_f and C_D are those of the
+    CPU to 1e-12, with the same iteration counts. With FGMRES they agree to 1e-9 to 4e-8 (±3
+    iterations, i.e. at the convergence tolerance).
+  - *Races.* None: relax, FGMRES and the coarse operators are bitwise repeatable and identical for
+    1 and 4 partitions on the device.
+  - *Outer iteration.* relax (4 sweeps) takes 247 ms (118 ns/cell); FGMRES takes 300 ms at 1 Krylov
+    vector. Pieces (ms): mean-flow residual 32, SA residual 19, mean-flow assembly 28, SA assembly 25,
+    mean-flow sweep 11.6, **SA sweep 24.9**, JFNK product 48, Krylov preconditioner 147, 11 dot
+    products 5.2. Four SA sweeps (100 ms) are 40 % of a relax iteration and 2/3 of the
+    preconditioner. Cause: `sa.k_line` re-evaluates the off-line `face_coefs` from FP64 W, ν̃ and
+    xc in the residual precision on every sweep, while the mean-flow `k_line` converts its inputs
+    to FP32 first (`to_s5`). FP64 runs at 1/64 rate on the A10G, which shows in the residual: FP64
+    32 ms vs FP32 3.3 ms.
+  - *Decided: no FP32 copies of W and metrics for the mean-flow sweeps.* A sweep with FP64 inputs
+    takes 1.06× as long as one with FP32 inputs, which is not worth the memory.
+  - *Multigrid depth: no cap needed for time.* Sweep time per level (ms): L0 11.8, L1 3.0, L2 1.7,
+    L3 0.93. Per cell, the coarse levels are poor (5.6 / 12 / 51 / 228 ns): with one thread per line,
+    below L1 a sweep costs ∝ line length, not cell count. The time per sweep still halves on every
+    level, so the coarsest level should be as deep as possible: 20 sweeps on L3 cost 19 ms, about
+    1.6 fine sweeps. Estimate for a V(2,2) with 4 levels: about 50 ms on L0 plus about 40 ms on
+    L1–L3. Restricting the state and assembling all coarse levels costs 4.8 ms (17 % of the fine
+    assembly).
+  - *Memory on the device:* 1826 B/cell with JFNK and 1947 with JFNK plus multigrid (the Krylov
+    workspace is 719 of these). That is about 12 M cells per A10G and 24 M per L40S.
+  - *Small 2D cases do not fit a GPU.* On 2DZP L1 (52 k cells; 136 lines per colour, one thread per
+    line) the A10G is only 1.7× faster than the CPU build (0.65 s per iteration). Measure M5 by
+    iteration count on the CPU, and time it on the GPU only with 3D grids.
 
 **Next:**
-- Run `gpu_check.py` on a g5 (A10G), then g6e (L40S): the per-line sweeps parallelize worse than the
-  residual, so the balance differs from the CPU.
+- **Done on the CPU: SA sweep in the solve precision.** `sa.k_line` now converts W, ν̃ and S to the
+  solve precision and calls `face_coefs_s` (the centroid difference x_j − x_i is still taken in
+  FP64, then converted: near-wall spacings of 1e-7 would lose all digits in FP32). No memory added.
+  2DZP levels 3 and 2: relax has the same iteration counts (244, 246) and C_f, C_D to 6 digits;
+  FGMRES has 91 and 124 iterations (was 90 and 126). Expected on the A10G: a relax iteration drops
+  from 247 to about 170 ms, and the Krylov preconditioner from 147 to about 70 ms; re-run
+  `gpu_check.py` to confirm. Then look at the SA assembly (25 ms, about the cost of the 5×5
+  mean-flow assembly; its FP64 source derivative may have to stay).
+- Run `gpu_check.py` on a g6e (L40S).
 - **Geometric linear multigrid preconditioner** (the decision above). It gives the coupling across
   the lines that both relax and FGMRES lack on 2DB.
   - **M1. Coarse grids (done, [grid/coarsen.py](../src/wmles_wrap/grid/coarsen.py)).**
@@ -584,8 +616,9 @@ increment below).
   - A C_L driver that adjusts α to reach the target C_L.
   - Force and moment breakdown by component (wing, fuselage).
 - **Memory:** the estimate below (about 700 B/cell, about 30 M cells per A10G and 60 M per L40S) is
-  too low: the R4 code measures ~2100 B/cell with JFNK and multigrid (R4, "GPU preparation"), about
-  10 M cells per A10G and 20 M per L40S, unless it is reduced first.
+  too low: the R4 code measures ~1950 B/cell on the A10G (~2100 on the CPU) with JFNK and
+  multigrid (R4, "GPU preparation"), about 12 M cells per A10G and 24 M per L40S, unless it is
+  reduced first.
   - FP64 Q, R, W and gradients: about 260 B.
   - FP32 L/D/U line blocks: 300 B.
   - δQ, RHS, metrics and SA: about 150 B.

@@ -185,6 +185,51 @@ def sa_kernels(mp: MixedPrecision):
         coef = half * (nui + nuj) + half * (nut_diff(nti, nui) + nut_diff(ntj, nuj)) + cb2 * (half * (nti + ntj) - nti)
         return wp.vector(vn, coef * w / sigma)
 
+    # face_coefs in the solve precision, for the line sweeps (FP64 is 1/64 rate on the GPUs; the
+    # centroid difference is taken in the residual precision before the conversion)
+    sv3, sv5 = mp.solve.vec3, mp.solve.vec5
+    s_zero, s_one, s_half, s_c15 = s(0.0), s(1.0), s(0.5), s(1.5)
+    s_cb2, s_cn1, s_inv_sigma = s(CB2), s(CN1), s(1.0 / SIGMA)
+
+    @wp.func
+    def to_s5(W: rv5):
+        return sv5(s(W[0]), s(W[1]), s(W[2]), s(W[3]), s(W[4]))
+
+    @wp.func
+    def to_s3(x: rv3):
+        return sv3(s(x[0]), s(x[1]), s(x[2]))
+
+    @wp.func
+    def nu_lam_s(W: sv5, p: Params):
+        T = W[4] / (W[0] * s(p.R))
+        m = s_one
+        if p.visc_model == 0:
+            sn = s(p.s_nd)
+            m = wp.pow(T, s_c15) * (s_one + sn) / (T + sn)
+        elif p.visc_model == 1:
+            m = wp.pow(T, s(p.power_exp))
+        return m * s(p.inv_re) / W[0]
+
+    @wp.func
+    def nut_diff_s(nt: s, nu: s):
+        out = nt
+        if nt < s_zero:
+            c3 = (nt / nu) * (nt / nu) * (nt / nu)
+            out = nt * (s_cn1 + c3) / (s_cn1 - c3)
+        return out
+
+    @wp.func
+    def face_coefs_s(Wi: sv5, Wj: sv5, nti: s, ntj: s, dd: sv3, S: sv3, p: Params):
+        """face_coefs in the solve precision; dd = x_j - x_i."""
+        uf = s_half * sv3(Wi[1] + Wj[1], Wi[2] + Wj[2], Wi[3] + Wj[3])
+        vn = wp.min(wp.dot(uf, S), s_zero)
+        w = wp.dot(S, dd) / wp.dot(dd, dd)
+        nui = nu_lam_s(Wi, p)
+        nuj = nu_lam_s(Wj, p)
+        coef = (s_half * (nui + nuj) + s_half * (nut_diff_s(nti, nui) + nut_diff_s(ntj, nuj))
+                + s_cb2 * (s_half * (nti + ntj) - nti))
+        return wp.vector(vn, coef * w * s_inv_sigma)
+
     @wp.func
     def ghost_factor(code: int, Wi: rv5, S: rv3, p: Params):
         """B in dnut_ghost = B dnut_i for the implicit operator (0: explicit)."""
@@ -388,8 +433,8 @@ def sa_kernels(mp: MixedPrecision):
         yp = s(0.0)
         for c in range(n):
             idx = cell(la, c + ng, t1 + ng, t2 + ng)
-            Wi = W[idx[0], idx[1], idx[2]]
-            nti = nut[idx[0], idx[1], idx[2]]
+            Wi = to_s5(W[idx[0], idx[1], idx[2]])
+            nti = s(nut[idx[0], idx[1], idx[2]])
             xi = xc[idx[0], idx[1], idx[2]]
             r = s(Rn[idx[0] - ng, idx[1] - ng, idx[2] - ng])
             for a in range(3):
@@ -403,10 +448,11 @@ def sa_kernels(mp: MixedPrecision):
                     code = fcode[2 * a + side]
                     use = (not (a == la and inside)) and (inside or code < 0)
                     if use:
-                        S = face_S(Si, Sj, Sk, idx, a, side)
-                        cf = face_coefs(Wi, W[nb[0], nb[1], nb[2]], nti, nut[nb[0], nb[1], nb[2]], xi,
-                                        xc[nb[0], nb[1], nb[2]], S, p)
-                        r = r - s(cf[0] - wp.max(cf[1], zero)) * dn_in[nb[0], nb[1], nb[2]]
+                        S = to_s3(face_S(Si, Sj, Sk, idx, a, side))
+                        dd = to_s3(xc[nb[0], nb[1], nb[2]] - xi)
+                        cf = face_coefs_s(Wi, to_s5(W[nb[0], nb[1], nb[2]]), nti, s(nut[nb[0], nb[1], nb[2]]),
+                                          dd, S, p)
+                        r = r - (cf[0] - wp.max(cf[1], s_zero)) * dn_in[nb[0], nb[1], nb[2]]
             dc = Dn[idx[0], idx[1], idx[2]]
             l = Ln[idx[0], idx[1], idx[2]]
             if c > 0:

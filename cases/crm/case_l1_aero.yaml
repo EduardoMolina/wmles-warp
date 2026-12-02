@@ -1,0 +1,53 @@
+# NASA CRM wing-body, DPW-5 L1 grid, static aeroelastic (R8) with the DPW-8/AEPW-4 equivalent beam
+# of the NTF 2.7 % wind-tunnel model (equivalent_beam.bdf, inches, lbf). Case 2a: M = 0.85,
+# Re = 5e6, C_L = 0.5. Development case on the coarsest grid.
+# The CFD grid is the full-scale CRM in inches; the beam is the same geometry x 0.027, so the loads
+# are scaled by q_inf (0.027 c)^2 and the displacements by 1 / 0.027 (aeroelastic.py).
+grid:
+  file: L1.T.rev01.cgns
+  format: cgns
+flow:
+  mach: 0.85
+  reynolds: 5.0e+6
+  temperature: 310.93
+  ref_length: 275.8        # c_ref [in]
+  beta: 2.5                # initial angle of attack [deg] (x-z plane); the C_L driver adjusts it
+  lift_axis: z
+  ref_area: 3.9093         # S_ref/2 over c_ref^2 (half model)
+  moment_center: [4.80747, 0.0, 0.645214]
+sgs: {model: none}
+wall_model: {type: none}
+numerics:
+  flux: roe_muscl
+  limiter: van_albada
+solver: {mode: rans}
+rans:
+  turbulence: sa
+  max_iterations: 2000     # final convergence on the converged shape
+  cfl_max: 200.0
+  tolerance: 1.0e-08
+boundaries:
+  - {patches: [BCWallViscousHeatFlux], type: wall}
+  - {patches: [BCSymmetryPlane], type: slip}
+  - {patches: [BCFarfield], type: farfield}
+deform:
+  axis: {bdf: equivalent_beam.bdf, scale: 0.027}   # beam coordinates = 0.027 x grid coordinates
+  span_axis: y
+  up_axis: z
+  blocks: [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]   # wing walls (CGNS zones 2, 3); fuselage fixed
+  junction: 120.5          # [in, full scale] outboard of the wing-fuselage intersection (y 118.7..120.3)
+  ramp: 0.05               # displacement ramp width / semispan
+  semispan: 1156.75        # [in, full scale]: eta = y / semispan
+aeroelastic:
+  # q_inf: <lbf/in^2>      # REQUIRED: dynamic pressure of the NTF test point (structure units)
+  cl_target: 0.5
+  initial_iterations: 800  # rigid start
+  inner_iterations: 200
+  coupling_iterations: 30
+  relaxation: aitken
+  omega: 0.5
+  tolerance: 1.0e-3
+  cl_tolerance: 1.0e-3
+run: {log_every: 10}
+output: {dir: out_aero}
+parallel: {devices: [cpu], partitions: 1}

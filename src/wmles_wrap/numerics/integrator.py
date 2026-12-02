@@ -164,6 +164,30 @@ class Integrator:
         self._sumsq: SumSquares | None = None  # residual norm reduction, built on first use
 
     # ---- setup ----------------------------------------------------------------------------
+    def refresh_geometry(self) -> None:
+        """Re-read the cached geometry after the solver's metrics changed (Solver.update_grid):
+        cell centroids (sources, SA verification terms), Dirichlet ghost centroids, total volume."""
+        ng = self.ng
+        for sid, d in self.data.items():
+            xc = self.s.metrics[sid].xc.numpy().astype(np.float64)
+            d.xc_interior = xc[ng:-ng, ng:-ng, ng:-ng]
+            for dr in d.dirichlet:
+                idx = dr.idx.numpy()
+                dr.xc = xc[idx[:, 0], idx[:, 1], idx[:, 2]]
+        self._vol_total = sum(float(self.s.interior(self.s.metrics[i].vol.numpy()).astype(np.float64).sum())
+                              for i in self.data)
+
+    def refresh_freestream(self) -> None:
+        """Rebuild the runtime constants and the inflow_total boundary states after
+        ``cfg.flow`` changed (Solver.set_incidence)."""
+        self.params = self._make_params()
+        for d in self.data.values():
+            for k, bl in enumerate(d.bcs):
+                if bl.code == BC_INFLOW_TOTAL:
+                    bc = d.sub.face_bc[2 * bl.axis + bl.side]
+                    p0, T0, dirn = inflow_total_state(bc, self.s.gas, self.s.cfg.flow)
+                    d.bcs[k] = _BCLaunch(bl.axis, bl.side, bl.code, T0, dirn, p0, bl.dims)
+
     def _make_params(self):
         cfg, gas = self.s.cfg, self.s.gas
         sc = self.prec.scalar

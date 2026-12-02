@@ -102,6 +102,8 @@ class Solver:
         self.time = 0.0
         self.level = 0 if coarse_of is None else coarse_of.level + 1
         self._coarse: list[Solver] | None = None
+        self.aeroelastic = None  # StaticAeroelastic (aeroelastic.py), when coupled
+        self.restart_extra: dict | None = None
 
         t0 = _time.perf_counter()
         if coarse_of is None:
@@ -161,6 +163,10 @@ class Solver:
             self.turbulence = SAModel(self)
         if cfg.init.type == "channel" and self.level == 0:
             self.init_channel()
+        if coarse_of is None and cfg.deform is not None and cfg.deform.tables is not None:
+            from .aeroelastic import apply_prescribed
+
+            apply_prescribed(self)  # R8 step 1: flight shape from the deflection tables
         self.setup_time = _time.perf_counter() - t0
 
     def coarse_levels(self) -> list[Solver]:
@@ -175,6 +181,49 @@ class Solver:
                 log.info("multigrid: %d coarse levels, cells %s", len(self._coarse),
                          " / ".join(str(sum(s.ncells for s in lev.subs)) for lev in [self, *self._coarse]))
         return self._coarse
+
+    # ---- geometry and free-stream updates (R8: deformation, aeroelastic coupling) ------------
+    def update_grid(self, blocks: list[np.ndarray]) -> None:
+        """Replace the node coordinates of the parent blocks by ``blocks`` (same shapes,
+        nondimensional, e.g. a deformed grid) and recompute everything that depends on them:
+        padded nodes (interfaces and their index maps are kept, so the new grid must stay point
+        matched), metrics, wall distance, the integrator's cached geometry and the multigrid
+        levels. The flow state is kept cell by cell."""
+        if len(blocks) != len(self.parent_blocks):
+            raise ValueError(f"update_grid: {len(blocks)} blocks, expected {len(self.parent_blocks)}")
+        for b, x in enumerate(blocks):
+            if x.shape != self.parent_blocks[b].shape:
+                raise ValueError(f"update_grid: block {b} has shape {x.shape}, expected {self.parent_blocks[b].shape}")
+            self.parent_blocks[b] = np.ascontiguousarray(x, dtype=np.float64)  # also self.grid.blocks
+        self._refresh_geometry()
+        fine = self
+        for lev in self._coarse or []:
+            for b, x in enumerate(coarsen_grid(fine.grid, fine.mg_plan[0]).blocks):
+                lev.parent_blocks[b] = x
+            lev._refresh_geometry()
+            fine = lev
+
+    def _refresh_geometry(self) -> None:
+        parents = parent_blocks_as_subs(self.parent_blocks)
+        build_padded_nodes(parents, self.interfaces, self.ng)
+        for s in self.subs:
+            lo, hi = s.lo, s.hi
+            s.x = self.parent_blocks[s.parent][lo[0]:hi[0] + 1, lo[1]:hi[1] + 1, lo[2]:hi[2] + 1].copy()
+        slice_padded_nodes(self.subs, parents, self.ng)
+        for s in self.subs:  # same dict object: holders of solver.metrics see the new entries
+            self.metrics[s.id] = compute_metrics(s.xp, self.prec, s.device)
+        self._wall_distance = None
+        self.integrator.refresh_geometry()
+
+    def set_incidence(self, alpha: float | None = None, beta: float | None = None) -> None:
+        """Change the free-stream direction (flow.alpha / flow.beta, degrees) on all levels: the
+        far-field state, the inflow_total directions and the force axes follow."""
+        if alpha is not None:
+            self.cfg.flow.alpha = float(alpha)
+        if beta is not None:
+            self.cfg.flow.beta = float(beta)
+        for lev in [self, *(self._coarse or [])]:
+            lev.integrator.refresh_freestream()
 
     # ---- state ------------------------------------------------------------------------------
     def _alloc_state(self, s: SubBlock) -> wp.array:
@@ -423,9 +472,15 @@ class Solver:
 
     def run(self) -> None:
         """Run according to cfg.run: steps/t_end, output, restart cadence (solver.mode: les), or
-        the steady implicit iterations (solver.mode: rans)."""
+        the steady implicit iterations (solver.mode: rans), coupled with the beam when an
+        aeroelastic block is given."""
         if self.cfg.solver.mode == "rans":
-            self.run_steady()
+            if self.cfg.aeroelastic is not None:
+                from .aeroelastic import StaticAeroelastic
+
+                StaticAeroelastic(self).run()
+            else:
+                self.run_steady()
             return
         cfg = self.cfg.run
         forces = self.out_dir / "forces.dat"
@@ -459,9 +514,10 @@ class Solver:
         self.write_stats()
         self.write_restart(self.out_dir / "restart_final.npz")
 
-    def run_steady(self) -> bool:
-        """Implicit pseudo-time iterations to a steady state (numerics/implicit.py). Writes the
-        convergence history (convergence.dat), the final field and a restart."""
+    def run_steady(self, max_iterations: int | None = None, write: bool = True) -> bool:
+        """Implicit pseudo-time iterations to a steady state (numerics/implicit.py), at most
+        ``max_iterations`` (default rans.max_iterations). Writes the convergence history
+        (convergence.dat) and, with ``write``, the final field and a restart."""
         from .numerics.implicit import ImplicitSolver
 
         if getattr(self, "implicit", None) is None:
@@ -471,14 +527,15 @@ class Solver:
             if self.implicit.iteration == 0:  # fresh run: start a new force history
                 (self.out_dir / "forces.dat").unlink(missing_ok=True)
             monitor = lambda: self._log_forces(step=self.implicit.iteration)  # noqa: E731
-        converged = self.implicit.run(log_every=self.cfg.run.log_every,
+        converged = self.implicit.run(max_iterations, log_every=self.cfg.run.log_every,
                                       history_file=self.out_dir / "convergence.dat", monitor=monitor)
         self.step = self.implicit.iteration
         log.info("steady solver %s after %d iterations (residual drop %.3e)",
                  "converged" if converged else "stopped", self.step,
                  self.implicit.history[-1][2] / self.implicit.res0 if self.implicit.history else float("nan"))
-        self.write_output()
-        self.write_restart(self.out_dir / "restart_final.npz")
+        if write:
+            self.write_output()
+            self.write_restart(self.out_dir / "restart_final.npz")
         return converged
 
     def interior(self, a: np.ndarray) -> np.ndarray:
@@ -591,12 +648,15 @@ class Solver:
             extra.update({f"wallsum{b:04d}_{FACE_NAMES[f]}": a for (b, f), a in self._parent_wall_sums().items()})
         if self.turbulence is not None:
             extra.update({f"nut{b:04d}": a for b, a in enumerate(self.turbulence.parent_nut())})
+        if self.aeroelastic is not None:
+            extra.update(self.aeroelastic.restart_extra())
         write_restart(path, self.step, self.time, self.parent_states(), self.prec.name, extra)
 
     def read_restart(self, path: str | Path) -> None:
         from .config import FACE_NAMES
 
         self.step, self.time, states, extra = read_restart(path, with_extra=True)
+        self.restart_extra = extra  # e.g. the aeroelastic state (aeroelastic.py)
         self.load_parent_states(states)
         if self.turbulence is not None and "nut0000" in extra:
             self.turbulence.load_parent_nut([extra[f"nut{b:04d}"] for b in range(len(states))])

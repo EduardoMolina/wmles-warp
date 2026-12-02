@@ -159,3 +159,14 @@ TMR infinite-grid bounds (2nd-order turbulence advection): C_L 1.0909–1.0911, 
 C_Dp 0.006060–0.006070, C_Dv 0.006205–0.006206, C_m 0.00676–0.00680. On II.4 C_L agrees with CFL3D on
 the same grid to 0.003 %, C_D to 0.4 % (pressure 0.3 %, viscous 0.5 % below), C_m to 0.2 %; the viscous
 drag is consistently 0.5–2 % below CFL3D's. II.4: 39 min on one CPU core.
+
+## R8: beam solver and mesh deformation
+
+| Study | Script | Result |
+|---|---|---|
+| Frame element vs closed form (cantilever tip force, moment, torque, axial; Euler–Bernoulli and shear-flexible), offsets = rigid links, rotation invariance, rigid-body null space, tip-mass frequency, CONM2 rigid-body mass | `tests/test_beam.py` | agreement to 1e-10 |
+| Transfer: rigid motions reproduced, force and moment conserved, ⟨Hq, F⟩ = ⟨q, HᵀF⟩, cubic bending exact, prescribed twist/bending on a rectangular wing | `tests/test_transfer.py` | to round-off |
+| IDW: translation exact, interfaces stay matched (bitwise), slip nodes stay on the plane; `update_grid` = fresh Solver (residual, coarse metrics, multigrid iteration bitwise); `set_incidence` = fresh Solver | `tests/test_deform.py` | bitwise |
+| Coupling loop (mocked flow): C_L driver and beam fixed point, restart | `tests/test_aeroelastic.py` | converged to 1e-6 |
+| CRM equivalent beam vs NASTRAN SOL 101/103 | `beam_nastran.py` | pending the f06 files |
+| CRM L1 deformed by the beam (16 mm model tip bending) | — | positive volumes; IDW 160 s on the CPU |

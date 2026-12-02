@@ -55,6 +55,7 @@ class SplitGrid:
     labels: list[dict[int, tuple[str, ...]]]  # per block: face -> BC labels (BC faces only)
     interface_faces: set[tuple[int, int]] = field(default_factory=set)  # (block, face) on 1-to-1 patches
     origin: list[tuple[int, tuple[int, int, int]]] = field(default_factory=list)  # (file block, node offset)
+    flipped: set[int] = field(default_factory=set)  # blocks whose k index was reversed (flip_k)
 
     @property
     def bc_faces(self) -> set[tuple[int, int]]:
@@ -64,6 +65,7 @@ class SplitGrid:
     def flip_k(self, b: int) -> None:
         """Reverse the k index of block ``b`` (left-handed grids), swapping kmin/kmax data."""
         self.blocks[b] = np.ascontiguousarray(self.blocks[b][:, :, ::-1])
+        self.flipped ^= {b}
         lab = self.labels[b]
         lo, hi = lab.pop(4, None), lab.pop(5, None)
         if lo is not None:

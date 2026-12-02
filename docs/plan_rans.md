@@ -27,7 +27,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | not started |
 | R6 | Dual-time stepping (URANS) | not started |
 | R7 | DDES / IDDES | not started |
-| R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), then general surface → volume | not started |
+| R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1) and the coupling loop with a C_L driver done; NASTRAN SOL 101/103 comparison and the CRM Case 2a run next |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
 | R10 | Chimera (overset) grids for wing/fuselage/tail configurations | not started |
 
@@ -646,7 +646,8 @@ increment below).
   - Grids: the DPW-5 common multiblock structured family (tiny to ultra-fine, about 0.6 M to
     about 150 M cells).
 - **Second configuration: DPW-6 wing-body** with the measured aeroelastic wing shape at each α.
-  The flight shape comes from the R8 step-1 tool or from the supplied DPW-6 grids.
+  The flight shape comes from the R8 step-1 tool, from the supplied DPW-6 grids, or from the R8
+  static aeroelastic coupling (DPW-8/AEPW-4).
   - α sweep up to buffet onset.
   - This is the bridge to R6/R7 and to the Phase 4 buffet work in [plan.md](plan.md).
 - **Reference data:**
@@ -719,51 +720,123 @@ increment below).
   - OAT15A buffet with DDES: experimental frequency and pressure RMS, and comparison with the WMLES
     results from Phase 4.
 
-### R8: mesh deformation
+### R8: mesh deformation and static aeroelastic coupling
 
-**Step 1: flight mesh from the jig mesh (first deliverable)**
-- Inputs, in a YAML `deform:` block:
-  - The elastic axis as a polyline of points from root to tip.
-  - Tables of bending deflection w(η) and twist θ(η) about the axis (nose-up positive). An in-plane
-    (fore-aft) deflection is optional. η is the normalized distance along the axis.
-  - The surface patches that move (the wing BC faces) and the ones that stay fixed (fuselage,
-    symmetry plane, far field).
-- Surface motion:
-  - Project each wing surface node onto the elastic axis to get η.
-  - Rotate the section about the local axis by θ(η).
-  - Rotate it by the bending slope dw/dη, so sections stay normal to the bent axis.
-  - Translate it by w(η).
-  - The tables are cubic splines. θ = w = 0 at the wing root/junction, so the displacement blends
-    to zero there.
-- Volume:
-  - Propagate the surface displacement with inverse-distance weighting (IDW; Luke, Collins &
-    Blades 2012). IDW is linear in the surface displacement.
-  - For larger twist, interpolate the rotation as well as the translation (same paper).
-  - Symmetry-plane nodes keep their normal coordinate. Far-field nodes stay fixed.
-- Cost: IDW is O(N_vol × N_surf). Use a reduced, greedy-selected surface point set and one Warp
-  kernel per sub-block, with FP64 coordinates.
-- Tool:
-  - A CLI command `python -m wmles_wrap deform case.yaml` writes the flight-shape Plot3D/CGNS grid.
-    It is an offline step, like `extrude`.
-  - Alternatively, `grid.deform` applies it at setup, before the metrics.
-- Quality checks:
-  - Positive cell volumes and the minimum Jacobian ratio, from `compute_metrics`
-    ([grid/metrics.py](../src/wmles_wrap/grid/metrics.py)).
-  - Interfaces stay point-matched, so connectivity detection still succeeds on the deformed grid.
-- Verify:
-  - A rigid rotation and translation of the whole grid is reproduced exactly.
-  - Analytic twist and bending on a straight rectangular wing: the sections match the prescribed
-    θ and w.
-  - CRM: deform the DPW jig grid with the DPW-6 measured twist and bending at each α, and compare
-    the surface with the deformed geometry supplied by DPW-6.
+The DPW-8/AEPW-4 static-deformation cases (CRM wing-body, M = 0.85, Re = 5×10⁶ and 19.8×10⁶,
+C_L sweeps; Case 2a at C_L = 0.5) compare the computed wing bending and twist with the NTF and ETW
+measurements. The ITA/Embraer contribution (Verri et al., DPW-8/AEPW-4 2026) coupled SU2 (RANS-SA-QCR)
+with a NASTRAN solid FEM: about 16 mm tip bending and −1.1° tip twist at C_L = 0.5 on the 2.7 % model.
+Here the structure is the DPW-8 equivalent beam (`cases/crm/equivalent_beam.bdf`), validated
+against NASTRAN SOL 101/103.
+
+**Common building blocks (done)**
+- Beam axis and transfer ([structure/transfer.py](../src/wmles_wrap/structure/transfer.py)):
+  - Stations are streamwise planes normal to `deform.span_axis`, like the RBE2 LE/TE points of the
+    DPW beam.
+  - A point in segment (i, i+1) moves with the beam line: axial part linear, transverse part cubic
+    Hermite with slopes θ×t. Its section rotation is the linear torsion plus t × du/ds, and the
+    rigid arm adds θ × (p − x_b).
+  - The operator H is linear and reproduces rigid motions. So the loads Hᵀ F conserve force and
+    moment, and the transfer is energy-consistent (tested).
+  - A C¹ ramp takes the wall displacement to zero at `deform.junction` (wing–fuselage
+    intersection) over `ramp` × semispan; the fuselage walls stay fixed (`deform.blocks`).
+- Volume ([grid/deform.py](../src/wmles_wrap/grid/deform.py)):
+  - Linear IDW of the translation (Luke, Collins & Blades 2012: A_i[(L/r)^3 + (0.2L/r)^5]), one
+    FP64 Warp kernel per block over all nodes.
+  - Sources: the moving wall nodes, the fixed walls and the far field (subsampled, zero).
+  - Boundary nodes take exact values; slip-face nodes slide in their plane. Coincident nodes of
+    different blocks move identically, so interfaces stay point-matched.
+  - Always X = X_jig + IDW(δ).
+  - IDW reproduces translations exactly, but not rotations away from the boundary. Rotation
+    interpolation (Luke et al.) is only needed for large twist.
+  - Cost on CRM L1 (13.5 k moving nodes, 16.9 k sources, 0.68 M nodes): 160 s on the CPU per
+    deformation. On a GPU it should take well under a second.
+- `Solver.update_grid(blocks)` replaces the parent node coordinates and recomputes everything that
+  depends on them:
+  - padded nodes (the interface index maps are kept) and metrics;
+  - the wall distance;
+  - the integrator's cached centroids and volumes;
+  - the multigrid levels.
+  It is bitwise the same as a Solver built on the new grid: residual, coarse metrics and one
+  multigrid implicit iteration (tested). `Solver.set_incidence` changes `flow.alpha`/`beta` on all
+  levels.
+
+**Step 1: flight mesh from the jig mesh (done)**
+- `deform.tables` gives bending w(η), streamwise twist θ(η) (nose-up positive) and an optional
+  in-plane deflection v(η), with η = s / `semispan`. Cubic splines give the nodal 6-DOF values:
+  translation w along `up_axis`, rotation θ about the span axis plus the bending slope about the
+  chord axis, so sections stay normal to the bent axis. These go through the same transfer and IDW.
+- The axis is `deform.axis.points` or the beam grids of `deform.axis.bdf`.
+- It is applied at setup. `python -m wmles_wrap deform case.yaml out.{p3d,cgns}` writes the grid in
+  the grid-file layout:
+  - Plot3D;
+  - or, for CGNS/HDF5, a copy of the input with the coordinates replaced, so the BCs and interfaces
+    are kept.
+- Still to do: compare with the DPW-6 deformed geometries.
+
+**Step 1b: static aeroelastic coupling (done; CRM validation next)**
+- Beam solver ([structure/](../src/wmles_wrap/structure/), numpy/scipy, float64, host):
+  - NASTRAN bulk data reader: small-, large- and free-field, continuations and the `1.-3` number
+    shorthand. Cards: GRID, CBEAM (orientation vector or G0, offsets WA/WB), PBEAM (constant
+    section), MAT1, CONM2, RBE2, SPC/SPC1, FORCE/MOMENT, PARAM WTMASS and EIGRL. Unknown cards are
+    an error.
+  - 12×12 frame element with NASTRAN CBEAM conventions (x from offset end A to B, plane 1 = (x, v),
+    I1 bends in plane 1) and rigid offsets.
+  - `aeroelastic.shear`: `none` is Euler–Bernoulli; `bdf` adds the shear parameter
+    φ = 12EI/(kAG L²) with the PBEAM default k = 1, as NASTRAN does with the deck as-is.
+  - CONM2 6×6 masses with offsets and the NASTRAN sign convention for the inertia products, scaled
+    by WTMASS.
+  - RBE2 by DOF elimination; SPC and AUTOSPC of stiffness-free DOFs.
+  - Static solve (Cholesky, factorized once). Modal solve with massless DOFs allowed: M x = μ K x,
+    mass-normalized, frequencies in Hz.
+  - Grid point weight generator (MO about the origin, weight units).
+- CRM beam (unit tip load, LOAD = 1): the reactions balance the load exactly.
+  - First frequencies 41.17, 127.9, 256.5, 341.0, 418.9 Hz (Euler–Bernoulli).
+  - Total weight 27.695 lbf (model).
+  - Shear flexibility changes the tip deflection by about 1e-4 relative.
+- `python -m wmles_wrap beam file.bdf [--modes N] [--shear none|bdf]` prints displacements, SPC
+  forces, frequencies and MO. `verification/beam_nastran.py` compares them with the NASTRAN f06
+  files: displacements of all grids, SPC forces, frequencies, MAC and MO.
+- Units:
+  - The beam is `deform.axis.scale` × the grid-file geometry. For the CRM it is the NTF 2.7 % model
+    in inches: tip y 31.3158 / 0.027 = 1159.85 = the L1 tip.
+  - Model loads = 2 q_inf (k)² F*, with k = scale / grid_scale and q_inf (`aeroelastic.q_inf`, in
+    structure force/length²) the test dynamic pressure.
+  - Displacements scale by 1/k.
+- Loop ([aeroelastic.py](../src/wmles_wrap/aeroelastic.py), `run` when an `aeroelastic:` block is
+  given):
+  1. `inner_iterations` RANS iterations (`initial_iterations` in the first, rigid cycle).
+  2. Wall loads outboard of the junction on the deformed geometry, then H^T.
+  3. Beam solve.
+  4. Aitken relaxation (`omega` as start; or fixed).
+  5. Deform the grid and `update_grid`.
+  6. C_L driver (optional): a secant update of the incidence (`flow.beta` with `lift_axis: z`,
+     else `alpha`), starting from `cl_slope` and limited to `max_angle_step` per cycle.
+  7. Stop when max|Δu| / max|u| < `tolerance` and |C_L − target| < `cl_tolerance`, then converge
+     the flow on the final shape (`rans.max_iterations`).
+- Output:
+  - `aeroelastic.dat` per cycle: incidence, C_L, C_D, C_M, tip bending and twist, ω, Δu.
+  - `deflection.dat` per station: η, bending and twist of the axis node, and of the LE/TE points
+    with the streamwise twist atan((w_LE − w_TE)/chord), as measured.
+  - `beam_displacements.dat`.
+  - Restarts store the beam displacement and the incidence.
+- CRM case [cases/crm/case_l1_aero.yaml](../cases/crm/case_l1_aero.yaml):
+  - Wing walls are blocks 8–19 (CGNS zones 2, 3); the fuselage walls (blocks 0–7, 20–21) reach
+    y = 122 in and stay fixed.
+  - Junction at y = 120.5 in, just outboard of the wing–fuselage intersection (y = 118.7…120.3).
+  - With the beam displacement scaled to a 16 mm model tip bending, L1 keeps positive volumes.
+- Still to do:
+  - NASTRAN SOL 101/103 f06 comparison (as-is and with PBEAM K1 = K2 = 0.0).
+  - q_inf of each NTF/ETW test point.
+  - Case 2a on L1, then the C_L sweeps on the GPU node, against the NTF/ETW bending and twist and
+    the SU2–NASTRAN curves.
 
 **Step 2: general surface → volume operator for R9**
 - The same IDW, as a Warp function of the surface displacement.
-- Its transpose comes from `wp.Tape` or is written explicitly, and is checked with a dot-product test.
+- Its transpose comes from `wp.Tape` or is written explicitly, and is checked with a dot-product
+  test. The beam (K, H) is linear with explicit transposes, so an aerostructural adjoint needs no
+  new structural code.
 - Later, an FFD or Hicks–Henne surface parametrization feeds it.
-
-**Later (optional):** static aeroelastic coupling, where twist and bending come from a beam model
-loaded by the RANS surface forces.
 
 ### R9: discrete adjoint and shape gradients (target)
 

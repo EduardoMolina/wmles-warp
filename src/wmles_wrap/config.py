@@ -267,6 +267,73 @@ class RansCfg:
     multigrid: MultigridCfg = field(default_factory=MultigridCfg)
 
 
+@dataclass
+class IdwCfg:
+    """Inverse-distance weights A_i [(L/r)^a + (alpha L/r)^b] (Luke, Collins & Blades 2012)."""
+
+    a: float = 3.0
+    b: float = 5.0
+    alpha: float = 0.2
+    farfield_stride: int = 2  # far-field source nodes: every n-th node along each face direction
+
+
+@dataclass
+class DeformAxisCfg:
+    """Beam axis: the grids of the CBEAM elements of a NASTRAN BDF (structure coordinates, which
+    are ``scale`` x the grid-file coordinates), or a polyline of points in grid-file units."""
+
+    bdf: str | None = None
+    scale: float = 1.0  # structure length / grid-file length (e.g. 0.027 for the 2.7 % CRM model)
+    points: list[list[float]] | None = None
+
+
+@dataclass
+class DeformTablesCfg:
+    """R8 step 1: prescribed deflection about the axis at eta = s / semispan."""
+
+    eta: list[float]
+    w: list[float]  # bending along deform.up_axis [grid-file units]
+    theta: list[float]  # streamwise twist [deg], nose-up positive
+    v: list[float] | None = None  # in-plane deflection along span x up [grid-file units]
+
+
+@dataclass
+class DeformCfg:
+    """Wing mesh deformation (R8): wall nodes move with a beam axis (structure/transfer.py), the
+    volume follows by IDW (grid/deform.py)."""
+
+    axis: DeformAxisCfg = field(default_factory=DeformAxisCfg)
+    span_axis: str = "y"
+    up_axis: str = "z"
+    # span coordinate [grid-file units] of the wing-fuselage junction: the wall displacement ramps
+    # (C1) from zero there to its full value over ramp x semispan, and loads are taken outboard of
+    # it. Default: the first axis node.
+    junction: float | None = None
+    ramp: float = 0.05
+    semispan: float | None = None  # [grid-file units]; default: the last axis node
+    blocks: list[int] | None = None  # walls of these blocks move (default: all walls)
+    tables: DeformTablesCfg | None = None  # prescribed deflection, applied at setup
+    idw: IdwCfg = field(default_factory=IdwCfg)
+
+
+@dataclass
+class AeroelasticCfg:
+    """Static aeroelastic coupling (R8): RANS loads -> beam (deform.axis.bdf) -> deformed grid."""
+
+    q_inf: float  # test dynamic pressure in structure units (force / length^2)
+    shear: str = "none"  # none: Euler-Bernoulli | bdf: PBEAM shear flexibility (K1 = K2 = 1)
+    cl_target: float | None = None  # adjust the angle of attack (flow.beta with lift_axis z, else alpha)
+    cl_tolerance: float = 1.0e-3
+    cl_slope: float = 0.1  # initial dC_L / d(angle) [1/deg] of the secant update
+    max_angle_step: float = 1.0  # [deg] per coupling cycle
+    coupling_iterations: int = 30
+    inner_iterations: int = 200  # RANS iterations per coupling cycle
+    initial_iterations: int | None = None  # RANS iterations of the first (rigid) cycle; default inner_iterations
+    relaxation: str = "aitken"  # aitken | fixed
+    omega: float = 0.5  # (initial) relaxation factor of the beam displacement
+    tolerance: float = 1.0e-4  # max |u_new - u| / max |u_new| (translations)
+
+
 VOLUME_FIELDS = ("rho", "u", "v", "w", "p", "T", "mach", "wall_distance", "nut", "mut")
 SURFACE_FIELDS = ("yplus", "cf", "cp", "ch", "p", "T", "q")
 
@@ -310,6 +377,8 @@ class CaseConfig:
     output: OutputCfg = field(default_factory=OutputCfg)
     solver: SolverCfg = field(default_factory=SolverCfg)
     rans: RansCfg = field(default_factory=RansCfg)
+    deform: DeformCfg | None = None
+    aeroelastic: AeroelasticCfg | None = None
     case_dir: Path = field(default_factory=Path.cwd)
 
     # ---- derived nondimensional constants -------------------------------------------
@@ -518,6 +587,52 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("run.stats_every must be >= 1")
     if cfg.run.restart_keep < 0:
         raise ConfigError("run.restart_keep must be >= 0")
+    _validate_deform(cfg, choice)
+
+
+def _validate_deform(cfg: CaseConfig, choice) -> None:
+    d = cfg.deform
+    if cfg.aeroelastic is not None and (d is None or d.axis.bdf is None):
+        raise ConfigError("aeroelastic needs deform.axis.bdf (the structural model)")
+    if d is None:
+        return
+    choice(d.span_axis, ("x", "y", "z"), "deform.span_axis")
+    choice(d.up_axis, ("x", "y", "z"), "deform.up_axis")
+    if d.span_axis == d.up_axis:
+        raise ConfigError("deform.span_axis and deform.up_axis must differ")
+    if (d.axis.bdf is None) == (d.axis.points is None):
+        raise ConfigError("deform.axis: give exactly one of bdf and points")
+    if d.axis.scale <= 0:
+        raise ConfigError("deform.axis.scale must be positive")
+    if d.axis.points is not None and (len(d.axis.points) < 2 or any(len(p) != 3 for p in d.axis.points)):
+        raise ConfigError("deform.axis.points: at least 2 points with 3 coordinates")
+    if d.ramp < 0 or (d.semispan is not None and d.semispan <= 0):
+        raise ConfigError("deform.ramp must be >= 0 and deform.semispan > 0")
+    if d.idw.a <= 0 or d.idw.b <= 0 or d.idw.alpha <= 0 or d.idw.farfield_stride < 1:
+        raise ConfigError("deform.idw: need a, b, alpha > 0 and farfield_stride >= 1")
+    t = d.tables
+    if t is not None:
+        n = len(t.eta)
+        if n < 2 or len(t.w) != n or len(t.theta) != n or (t.v is not None and len(t.v) != n):
+            raise ConfigError("deform.tables: eta, w, theta (and v) need the same length >= 2")
+        if any(b <= a for a, b in zip(t.eta, t.eta[1:])):
+            raise ConfigError("deform.tables.eta must be increasing")
+        if cfg.aeroelastic is not None:
+            raise ConfigError("deform.tables (prescribed deflection) and aeroelastic exclude each other")
+    a = cfg.aeroelastic
+    if a is not None:
+        if cfg.solver.mode != "rans":
+            raise ConfigError("aeroelastic needs solver.mode: rans")
+        choice(a.shear, ("none", "bdf"), "aeroelastic.shear")
+        choice(a.relaxation, ("aitken", "fixed"), "aeroelastic.relaxation")
+        if a.q_inf <= 0 or a.coupling_iterations < 1 or a.inner_iterations < 1 or (
+                a.initial_iterations is not None and a.initial_iterations < 1):
+            raise ConfigError("aeroelastic: need q_inf > 0 and coupling_iterations, inner_iterations, "
+                              "initial_iterations >= 1")
+        if not 0 < a.omega <= 1 or a.tolerance <= 0 or a.cl_tolerance <= 0 or a.cl_slope <= 0 or a.max_angle_step <= 0:
+            raise ConfigError("aeroelastic: need 0 < omega <= 1 and positive tolerance, cl_tolerance, cl_slope, max_angle_step")
+        if a.cl_target is not None and cfg.flow.ref_area is None:
+            raise ConfigError("aeroelastic.cl_target needs flow.ref_area")
     if cfg.grid.extrude is not None and cfg.grid.extrude.nk < 2:
         raise ConfigError("grid.extrude.nk must be >= 2")
 

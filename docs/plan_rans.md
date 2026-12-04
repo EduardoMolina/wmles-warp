@@ -27,7 +27,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | not started |
 | R6 | Dual-time stepping (URANS) | not started |
 | R7 | DDES / IDDES | not started |
-| R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1) and the coupling loop with a C_L driver done; NASTRAN SOL 101/103 comparison and the CRM Case 2a run next |
+| R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1), the coupling loop with a C_L driver and the NASTRAN SOL 101/103 verification done; the CRM Case 2a run next |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
 | R10 | Chimera (overset) grids for wing/fuselage/tail configurations | not started |
 
@@ -797,6 +797,16 @@ against NASTRAN SOL 101/103.
 - `python -m wmles_wrap beam file.bdf [--modes N] [--shear none|bdf]` prints displacements, SPC
   forces, frequencies and MO. `verification/beam_nastran.py` compares them with the NASTRAN f06
   files: displacements of all grids, SPC forces, frequencies, MAC and MO.
+- NASTRAN SOL 101/103 verification of the CRM beam (deck as-is, i.e. PBEAM default K1 = K2 = 1.0):
+  - With `--shear bdf` everything matches NASTRAN:
+    - SOL 101 (all grids): max |Δu| / max |u| is 7.8e-8 for translations and 1.1e-7 for rotations.
+    - SOL 103: the worst relative difference over the first 10 frequencies and the MO matrix is
+      1.6e-7.
+  - With `--shear none` (Euler–Bernoulli) against the same run, the differences are the shear
+    effect: 0.01 % in the static case, < 0.2 % for modes 1–5 and 7–10, and 1.19 % for mode 6
+    (474.1 Hz). Mode 6 is the first fore-aft (T1) bending mode; I2 ≈ 70 I1, so its shear parameter
+    φ is much larger than in the vertical bending modes. Our own EB/shear ratios reproduce these
+    differences (1.0e-4 static, 1.189e-2 for mode 6).
 - Units:
   - The beam is `deform.axis.scale` × the grid-file geometry. For the CRM it is the NTF 2.7 % model
     in inches: tip y 31.3158 / 0.027 = 1159.85 = the L1 tip.
@@ -826,7 +836,6 @@ against NASTRAN SOL 101/103.
   - Junction at y = 120.5 in, just outboard of the wing–fuselage intersection (y = 118.7…120.3).
   - With the beam displacement scaled to a 16 mm model tip bending, L1 keeps positive volumes.
 - Still to do:
-  - NASTRAN SOL 101/103 f06 comparison (as-is and with PBEAM K1 = K2 = 0.0).
   - q_inf of each NTF/ETW test point.
   - Case 2a on L1, then the C_L sweeps on the GPU node, against the NTF/ETW bending and twist and
     the SU2–NASTRAN curves.

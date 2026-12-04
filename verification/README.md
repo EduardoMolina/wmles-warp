@@ -168,5 +168,5 @@ drag is consistently 0.5–2 % below CFL3D's. II.4: 39 min on one CPU core.
 | Transfer: rigid motions reproduced, force and moment conserved, ⟨Hq, F⟩ = ⟨q, HᵀF⟩, cubic bending exact, prescribed twist/bending on a rectangular wing | `tests/test_transfer.py` | to round-off |
 | IDW: translation exact, interfaces stay matched (bitwise), slip nodes stay on the plane; `update_grid` = fresh Solver (residual, coarse metrics, multigrid iteration bitwise); `set_incidence` = fresh Solver | `tests/test_deform.py` | bitwise |
 | Coupling loop (mocked flow): C_L driver and beam fixed point, restart | `tests/test_aeroelastic.py` | converged to 1e-6 |
-| CRM equivalent beam vs NASTRAN SOL 101/103 | `beam_nastran.py` | pending the f06 files |
+| CRM equivalent beam vs NASTRAN SOL 101/103 (deck as-is, `--shear bdf`) | `beam_nastran.py` | displacements 7.8e-8 (translations), 1.1e-7 (rotations); frequencies and MO 1.6e-7; Euler–Bernoulli differs by up to 1.19 % (mode 6, fore-aft bending) |
 | CRM L1 deformed by the beam (16 mm model tip bending) | — | positive volumes; IDW 160 s on the CPU |

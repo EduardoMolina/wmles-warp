@@ -2,12 +2,12 @@
 
     python verification/beam_nastran.py cases/crm/equivalent_beam.bdf \
         --sol101 verification/data/crm_beam/sol101.f06 --sol103 verification/data/crm_beam/sol103.f06 \
-        [--shear none|bdf] [--modes 10]
+        [--shear bdf|none] [--modes 10]
 
-``--shear none`` is Euler-Bernoulli (NASTRAN: PBEAM with K1 = K2 = 0.0); ``--shear bdf`` uses the
-PBEAM default K1 = K2 = 1.0 (NASTRAN run on the deck as-is). SOL 101 compares the displacements of
-every grid (beam, LE/TE dependent grids) for the deck's LOAD set and the SPC forces; SOL 103
-compares the natural frequencies, the MAC of each mode with the NASTRAN eigenvector and, when
+``--shear bdf`` (default) uses the PBEAM default K1 = K2 = 1.0 (NASTRAN run on the deck as-is);
+``--shear none`` is Euler-Bernoulli (NASTRAN: PBEAM with K1 = K2 = 0.0). SOL 101 compares the
+displacements of every grid (beam, LE/TE dependent grids) for the deck's LOAD set and the SPC
+forces; SOL 103 compares the natural frequencies, the MAC of each mode with the NASTRAN eigenvector and, when
 PARAM GRDPNT is set, the grid point weight generator MO matrix.
 """
 
@@ -82,7 +82,7 @@ def main() -> int:
     ap.add_argument("bdf")
     ap.add_argument("--sol101")
     ap.add_argument("--sol103")
-    ap.add_argument("--shear", choices=["none", "bdf"], default="none")
+    ap.add_argument("--shear", choices=["bdf", "none"], default="bdf")
     ap.add_argument("--modes", type=int, default=10)
     ap.add_argument("--tol", type=float, default=1e-5)
     a = ap.parse_args()

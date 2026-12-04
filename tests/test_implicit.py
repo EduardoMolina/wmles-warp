@@ -159,6 +159,9 @@ def test_rans_config_validation(tmp_path):
     with pytest.raises(ConfigError, match="rans.smoother"):
         config_from_dict({**base, "sgs": {"model": "none"}, "wall_model": {"type": "none"},
                           "rans": {"smoother": "point"}})
+    with pytest.raises(ConfigError, match="rans.line_streams"):
+        config_from_dict({**base, "sgs": {"model": "none"}, "wall_model": {"type": "none"},
+                          "rans": {"line_streams": 0}})
 
 
 def test_nonfinite_linear_correction_is_retried_at_lower_cfl(tmp_path):
@@ -193,3 +196,65 @@ def test_nonfinite_linear_correction_is_retried_at_lower_cfl(tmp_path):
     assert s.run_steady()
     for a, b in zip(ref.parent_states(), s.parent_states()):
         assert np.abs(a - b).max() < 1e-8 * np.abs(a).max()
+
+
+def _line_residual(la, D, Lo, Up, rhs, x, ng):
+    """rhs - (Lo x[c-1] + D x[c] + Up x[c+1]) along the lines (axis la) of one sub-block's interior,
+    per line (n1, n2, ...): max norm over the line; 5x5 blocks or scalars."""
+    sl = (slice(ng, -ng),) * 3
+    D, Lo, Up, x = (np.moveaxis(a[sl], la, 0) for a in (D, Lo, Up, x))
+    rhs = np.moveaxis(rhs, la, 0)
+    mul = (lambda A, v: np.einsum("...ij,...j->...i", A, v)) if D.ndim == 5 else (lambda A, v: A * v)
+    r = rhs - mul(D, x)
+    r[1:] -= mul(Lo[1:], x[:-1])
+    r[:-1] -= mul(Up[:-1], x[1:])
+    r = np.abs(r).max(axis=0)
+    return r.max(axis=-1) if r.ndim == 3 else r
+
+
+@pytest.mark.parametrize("partitions", [1, 3])
+def test_line_sweep_solves_the_lines(tmp_path, partitions):
+    """The factored line sweep (k_factor once per assembly, k_line per sweep), mean flow and SA:
+    one line-Jacobi sweep from zero solves every line's tridiagonal system (the off-line neighbours
+    are zero), and one zebra sweep solves every colour-0 line's (its off-line neighbours are colour
+    1, still zero then) and visits every colour-1 line (zebra launches cover only the lines of the
+    colour: odd and even line counts, partition parity offsets)."""
+    from helpers import _two_block_case
+    from test_multigrid import _set_fine_state
+
+    rng = np.random.default_rng(1)
+    for smoother in ("line_jacobi", "zebra"):
+        path = tmp_path / f"{smoother}{partitions}"
+        path.mkdir()
+        s = _two_block_case(path, partitions, dims=(17, 9, 12), extra={
+            "sgs": {"model": "none"}, "wall_model": {"type": "none"}, "numerics": {"flux": "roe_muscl"},
+            "solver": {"mode": "rans"}, "rans": {"turbulence": "sa", "smoother": smoother}})
+        _set_fine_state(s)
+        s.integrator.rhs(0.0, 0)
+        imp, turb, ng = ImplicitSolver(s, krylov=False), s.turbulence, s.ng
+        imp.assemble(50.0)
+        turb.assemble(50.0)
+        rhs, rhs_t = {}, {}
+        for sb in s.subs:
+            L = imp.lines[sb.id]
+            r = np.zeros(L.rhs.shape + (5,))
+            rhs[sb.id] = rng.standard_normal(tuple(sb.nc) + (5,))
+            r[ng:-ng, ng:-ng, ng:-ng] = rhs[sb.id]
+            L.rhs.assign(r)
+            rhs_t[sb.id] = rng.standard_normal(tuple(sb.nc))
+            turb.R[sb.id].assign(rhs_t[sb.id])
+        imp.relax(sweeps=1)
+        turb.relax(s.cfg.rans, smoother == "zebra", sweeps=1)
+        for sb in s.subs:
+            L = imp.lines[sb.id]
+            o1, o2 = [a for a in range(3) if a != L.la]
+            colour = (L.offset + np.add.outer(np.arange(sb.nc[o1]), np.arange(sb.nc[o2]))) % 2
+            exact = colour == 0 if smoother == "zebra" else np.ones_like(colour, dtype=bool)
+            for res, x in ((_line_residual(L.la, L.D.numpy(), L.Lo.numpy(), L.Up.numpy(), rhs[sb.id], L.dq.numpy(),
+                                           ng), L.dq.numpy()),
+                           (_line_residual(L.la, turb.D[sb.id].numpy(), turb.L[sb.id].numpy(), turb.U[sb.id].numpy(),
+                                           rhs_t[sb.id], turb.dn[sb.id].numpy(), ng), turb.dn[sb.id].numpy())):
+                assert res[exact].max() < 1e-4, (smoother, sb.id, res[exact].max())
+                visited = np.moveaxis(np.abs(x[ng:-ng, ng:-ng, ng:-ng]), L.la, 0).max(axis=0)
+                visited = visited.max(axis=-1) if visited.ndim == 3 else visited
+                assert np.all(visited > 0), (smoother, sb.id)

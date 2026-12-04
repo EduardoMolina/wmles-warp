@@ -5,8 +5,9 @@
               cases/tmr/2DZP/, git-ignored).
 2. race     : a small 3D box (relax, FGMRES, multigrid) run twice and with 1 and 4 partitions on
               the device must give the same bits (the CPU build runs kernels serially, so the tests
-              cannot see a data race), also for the multigrid coarse operators; device vs CPU
-              differences are reported.
+              cannot see a data race), also for the multigrid coarse operators and for the 4
+              sub-blocks' line kernels on concurrent streams vs one after the other
+              (rans.line_streams: 1); device vs CPU differences are reported.
 3. timing   : the pieces of an outer iteration and of the multigrid levels, a multigrid cycle and
               outer iterations with it (linear solver, FGMRES preconditioner) on an n^3 box, FP64
               residual / FP32 solve, and the line sweeps again with an FP32 residual (W and metrics
@@ -60,7 +61,7 @@ def box_grid(n: int) -> np.ndarray:
 
 
 def box_case(tmp: Path, n: int, device: str, partitions: int = 1, precision: str = "float64", levels: int = 3,
-             linear_solver: str = "fgmres") -> Solver:
+             linear_solver: str = "fgmres", rans: dict | None = None) -> Solver:
     grid = tmp / f"box{n}.p3d"
     if not grid.exists():
         write_plot3d(grid, [box_grid(n)])
@@ -70,7 +71,7 @@ def box_case(tmp: Path, n: int, device: str, partitions: int = 1, precision: str
         "sgs": {"model": "none"}, "wall_model": {"type": "none"},
         "numerics": {"flux": "roe_muscl", "precision": precision},
         "solver": {"mode": "rans"},
-        "rans": {"turbulence": "sa", "linear_solver": linear_solver, "multigrid": {"levels": levels}},
+        "rans": {"turbulence": "sa", "linear_solver": linear_solver, "multigrid": {"levels": levels}, **(rans or {})},
         "boundaries": [{"faces": ["jmin", "jmax"], "type": "wall"}],
         "periodic": [{"translation": [LX, 0, 0]}, {"translation": [0, 0, LZ]}],
         "run": {"log_every": 10**6}, "output": {"dir": str(tmp / "out")},
@@ -130,8 +131,8 @@ def check_correct(device: str, levels: list[int], cpu: bool) -> dict:
 
 
 # ---- 2. data races and partition independence ----------------------------------------------------
-def _iterate(tmp, n, device, partitions, solver, iterations):
-    s = box_case(tmp, n, device, partitions, linear_solver=solver)
+def _iterate(tmp, n, device, partitions, solver, iterations, rans=None):
+    s = box_case(tmp, n, device, partitions, linear_solver=solver, rans=rans)
     s.implicit = ImplicitSolver(s)
     for _ in range(iterations):
         s.implicit.iterate()
@@ -154,13 +155,20 @@ def check_race(tmp: Path, device: str, cpu: bool, n: int = 32, iterations: int =
     out, ok = {}, True
     for solver in ("relax", "fgmres", "multigrid"):
         a = _iterate(tmp, n, device, 1, solver, iterations)
+        four = _iterate(tmp, n, device, 4, solver, iterations)
         for name, b in (("repeat", _iterate(tmp, n, device, 1, solver, iterations)),
-                        ("4 partitions", _iterate(tmp, n, device, 4, solver, iterations))):
+                        ("4 partitions", four)):
             same = all(np.array_equal(a[k], b[k]) for k in a)
             diff = max(max_rel(b["U"], a["U"]), max_rel(b["nut"], a["nut"]))
             out[f"{solver} {name}"] = {"identical": same, "max_rel_diff": diff}
             print(f"  {solver:6s} {name:13s}: {'identical' if same else f'DIFFERENT (max relative {diff:.1e})'}")
             ok &= same
+        # the line kernels of the 4 sub-blocks run concurrently on CUDA streams (rans.line_streams)
+        seq = _iterate(tmp, n, device, 4, solver, iterations, rans={"line_streams": 1})
+        same = all(np.array_equal(four[k], seq[k]) for k in four)
+        out[f"{solver} streams"] = {"identical": same}
+        print(f"  {solver:6s} {'streams':13s}: {'identical' if same else 'DIFFERENT'} to sequential launches")
+        ok &= same
         if cpu and device != "cpu":
             c = _iterate(tmp, n, "cpu", 1, solver, iterations)
             diff = max(max_rel(a["U"], c["U"]), max_rel(a["nut"], c["nut"]))
@@ -240,6 +248,8 @@ def _timing_fp64(tmp: Path, device: str, n: int, reps: int) -> tuple[dict, dict,
     T("residual norms (mean flow + SA)", lambda: (I.residual_norms(), turb.residual_norm()))
     T("assemble line blocks (mean flow)", lambda: imp.assemble(100.0))
     T("assemble line blocks (SA)", lambda: turb.assemble(100.0))
+    T("line factorization (mean flow)", imp.factor)
+    T("line factorization (SA)", lambda: turb.factor(cfg.line_streams))
     sweep = T("line sweep (mean flow)", lambda: imp.relax(sweeps=1))
     T("line sweep (SA)", lambda: turb.relax(cfg, True, sweeps=1))
     T("sweep convergence check", lambda: sweep_converged([(L.dq, L.dq2) for L in imp.lines.values()], s.ng,

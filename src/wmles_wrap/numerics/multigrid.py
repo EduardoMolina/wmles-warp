@@ -182,6 +182,7 @@ class Transfer:
             Lf, Lc = fine_op.lines[sb.id], coarse_op.lines[sb.id]
             wp.launch(self.k_galerkin_dts, dim=sb.nc, inputs=[Lf.dts, ng, self.factor[sb.id]],
                       outputs=[Lc.D, Lc.dts], device=sb.device)
+        coarse_op.factored = False  # D changed: the line factorization is redone before the next sweep
 
 
 class Multigrid:

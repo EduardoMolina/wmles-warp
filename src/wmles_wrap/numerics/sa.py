@@ -32,6 +32,7 @@ difference in the residual precision) on the diagonal.
 import numpy as np
 import warp as wp
 
+from ..parallel.streams import launch_concurrent
 from ..precision import MixedPrecision, kernel_factory
 from .kernels import (BC_DIRICHLET, BC_EXTRAPOLATE, BC_FARFIELD, BC_INFLOW, BC_INFLOW_TOTAL, BC_OUTFLOW,
                       BC_SLIP,
@@ -68,6 +69,7 @@ def sa_kernels(mp: MixedPrecision):
     R = mp.residual
     rs, rv3, rv5 = R.scalar, R.vec3, R.vec5
     s = mp.solve.scalar
+    s6 = wp.types.vector(6, s)  # per-face off-diagonal coefficients of a cell (face 2 a + side)
     K = make_kernels(R)
     Params, mat33 = K["Params"], K["mat33"]
     zero, one, half, two = rs(0.0), rs(1.0), rs(0.5), rs(2.0)
@@ -352,6 +354,7 @@ def sa_kernels(mp: MixedPrecision):
         Dn: wp.array3d(dtype=s),
         Ln: wp.array3d(dtype=s),
         Un: wp.array3d(dtype=s),
+        Cn: wp.array3d(dtype=s6),
     ):
         a0, b0, c0 = wp.tid()
         idx = wp.vec3i(a0 + ng, b0 + ng, c0 + ng)
@@ -374,6 +377,7 @@ def sa_kernels(mp: MixedPrecision):
         up = rs(0.0)
         Wi_s = to_s5(Wi)
         nti_s = s(nti)
+        cn = s6()
         for a in range(3):
             for side in range(2):
                 nb = wp.vec3i(idx[0], idx[1], idx[2])
@@ -387,7 +391,9 @@ def sa_kernels(mp: MixedPrecision):
                                  to_s3(xc[nb[0], nb[1], nb[2]] - xi), to_s3(S), p)
                 dc = wp.max(c[1], s_zero)
                 own = rs(dc - c[0])  # dRes_i/dnut_i
-                off = rs(c[0] - dc)  # dRes_i/dnut_j
+                off_s = c[0] - dc
+                off = rs(off_s)  # dRes_i/dnut_j
+                cn[2 * a + side] = off_s  # k_line: the neighbours off the line solve
                 diag = diag + own
                 inside = nb[a] >= ng and nb[a] < ng + nc[a]
                 code = fcode[2 * a + side]
@@ -403,43 +409,65 @@ def sa_kernels(mp: MixedPrecision):
         Dn[idx[0], idx[1], idx[2]] = s(diag)
         Ln[idx[0], idx[1], idx[2]] = s(lo)
         Un[idx[0], idx[1], idx[2]] = s(up)
+        Cn[idx[0], idx[1], idx[2]] = cn
+
+    @wp.kernel(module="unique")
+    def k_factor(
+        ng: int,
+        nc: wp.vec3i,
+        la: int,
+        Dn: wp.array3d(dtype=s),
+        Ln: wp.array3d(dtype=s),
+        Un: wp.array3d(dtype=s),
+        Pv: wp.array3d(dtype=s),
+        G: wp.array3d(dtype=s),
+    ):
+        """Thomas forward elimination of every line, once per assembled system: pivots
+        Pv = Dn - Ln G_prev and G = Un / Pv."""
+        t1, t2 = wp.tid()
+        n = nc[la]
+        gp = s(0.0)
+        for c in range(n):
+            idx = cell(la, c + ng, t1 + ng, t2 + ng)
+            dc = Dn[idx[0], idx[1], idx[2]]
+            if c > 0:
+                dc = dc - Ln[idx[0], idx[1], idx[2]] * gp
+            gp = Un[idx[0], idx[1], idx[2]] / dc
+            Pv[idx[0], idx[1], idx[2]] = dc
+            G[idx[0], idx[1], idx[2]] = gp
 
     @wp.kernel(module="unique")
     def k_line(
-        W: wp.array3d(dtype=rv5),
-        nut: wp.array3d(dtype=rs),
-        xc: wp.array3d(dtype=rv3),
-        Si: wp.array3d(dtype=rv3),
-        Sj: wp.array3d(dtype=rv3),
-        Sk: wp.array3d(dtype=rv3),
         ng: int,
         nc: wp.vec3i,
         la: int,
         fcode: wp.array(dtype=int),
-        p: Params,
-        Dn: wp.array3d(dtype=s),
         Ln: wp.array3d(dtype=s),
-        Un: wp.array3d(dtype=s),
+        Cn: wp.array3d(dtype=s6),
+        Pv: wp.array3d(dtype=s),
+        G: wp.array3d(dtype=s),
         Rn: wp.array3d(dtype=rs),
         dn_in: wp.array3d(dtype=s),
         color: int,
         offset: int,
-        G: wp.array3d(dtype=s),
+        n2: int,
         Y: wp.array3d(dtype=s),
         dn_out: wp.array3d(dtype=s),
     ):
-        t1, t2 = wp.tid()
-        if color >= 0 and (offset + t1 + t2) % 2 != color:
-            return
+        """One line sweep with the stored off-line coefficients (k_assemble) and the k_factor
+        elimination; zebra colours as the mean-flow k_line."""
+        t1, h2 = wp.tid()
+        t2 = h2
+        if color >= 0:
+            t2 = 2 * h2 + (offset + t1 + color) % 2
+            if t2 >= n2:
+                return
         n = nc[la]
-        gp = s(0.0)
         yp = s(0.0)
         for c in range(n):
             idx = cell(la, c + ng, t1 + ng, t2 + ng)
-            Wi = to_s5(W[idx[0], idx[1], idx[2]])
-            nti = s(nut[idx[0], idx[1], idx[2]])
-            xi = xc[idx[0], idx[1], idx[2]]
             r = s(Rn[idx[0] - ng, idx[1] - ng, idx[2] - ng])
+            cn = Cn[idx[0], idx[1], idx[2]]
             for a in range(3):
                 for side in range(2):
                     nb = wp.vec3i(idx[0], idx[1], idx[2])
@@ -451,19 +479,10 @@ def sa_kernels(mp: MixedPrecision):
                     code = fcode[2 * a + side]
                     use = (not (a == la and inside)) and (inside or code < 0)
                     if use:
-                        S = to_s3(face_S(Si, Sj, Sk, idx, a, side))
-                        dd = to_s3(xc[nb[0], nb[1], nb[2]] - xi)
-                        cf = face_coefs_s(Wi, to_s5(W[nb[0], nb[1], nb[2]]), nti, s(nut[nb[0], nb[1], nb[2]]),
-                                          dd, S, p)
-                        r = r - (cf[0] - wp.max(cf[1], s_zero)) * dn_in[nb[0], nb[1], nb[2]]
-            dc = Dn[idx[0], idx[1], idx[2]]
-            l = Ln[idx[0], idx[1], idx[2]]
+                        r = r - cn[2 * a + side] * dn_in[nb[0], nb[1], nb[2]]
             if c > 0:
-                dc = dc - l * gp
-                r = r - l * yp
-            gp = Un[idx[0], idx[1], idx[2]] / dc
-            yp = r / dc
-            G[idx[0], idx[1], idx[2]] = gp
+                r = r - Ln[idx[0], idx[1], idx[2]] * yp
+            yp = r / Pv[idx[0], idx[1], idx[2]]
             Y[idx[0], idx[1], idx[2]] = yp
         x = s(yp)
         last = cell(la, n - 1 + ng, t1 + ng, t2 + ng)
@@ -479,7 +498,7 @@ def sa_kernels(mp: MixedPrecision):
         a0, b0, c0 = wp.tid()
         nut[a0 + ng, b0 + ng, c0 + ng] = nut[a0 + ng, b0 + ng, c0 + ng] + rs(dn[a0 + ng, b0 + ng, c0 + ng])
 
-    return k_ghost, k_mut, k_residual, k_assemble, k_line, k_update
+    return k_ghost, k_mut, k_residual, k_assemble, k_factor, k_line, k_update
 
 
 class SAModel:
@@ -490,7 +509,7 @@ class SAModel:
 
         self.s = solver
         self.mp = solver_mixed(solver)
-        (self.k_ghost, self.k_mut, self.k_residual, self.k_assemble, self.k_line,
+        (self.k_ghost, self.k_mut, self.k_residual, self.k_assemble, self.k_factor, self.k_line,
          self.k_update) = sa_kernels(self.mp)
         g = solver.gas
         self.nut_inf = solver.cfg.rans.nut_inf_ratio * float(g.mu(np.float64(1.0))) / 1.0  # rho_inf = 1
@@ -501,14 +520,17 @@ class SAModel:
         self.source_fn = None  # verification: x (N, 3) -> nut forcing per unit volume (steady)
         self._src = {}
         self._sumsq: SumSquares | None = None  # residual norm reduction, built on first use
-        self.nut, self.R, self.D, self.L, self.U, self.G, self.Y, self.dn, self.dn2 = ({} for _ in range(9))
+        self.nut, self.R, self.D, self.L, self.U, self.Pv, self.G, self.Y, self.dn, self.dn2 = ({} for _ in range(10))
+        self.C = {}  # off-line coefficients per cell (k_assemble -> k_line)
+        self.factored = False  # Pv, G match the assembled D, L, U
         for sb in solver.subs:
             pad = sb.padded_shape_cells(ng)
             dev = sb.device
             self.nut[sb.id] = wp.full(pad, rp.scalar(self.nut_inf), dtype=rp.scalar, device=dev)
             self.R[sb.id] = wp.zeros(sb.nc, dtype=rp.scalar, device=dev)
-            for arr in (self.D, self.L, self.U, self.G, self.Y, self.dn, self.dn2):
+            for arr in (self.D, self.L, self.U, self.Pv, self.G, self.Y, self.dn, self.dn2):
                 arr[sb.id] = wp.zeros(pad, dtype=sp.scalar, device=dev)
+            self.C[sb.id] = wp.zeros(pad, dtype=wp.types.vector(6, sp.scalar), device=dev)
 
     # ---- called from Integrator.rhs ---------------------------------------------------------
     def fill_ghosts(self) -> None:
@@ -578,9 +600,19 @@ class SAModel:
             wp.launch(self.k_assemble, dim=d.sub.nc,
                       inputs=[d.W, d.GU, self.nut[sid], d.mut, dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, rs(cfl), ng,
                               wp.vec3i(*d.sub.nc), L.la, L.fcode, P],
-                      outputs=[self.D[sid], self.L[sid], self.U[sid]], device=d.sub.device)
+                      outputs=[self.D[sid], self.L[sid], self.U[sid], self.C[sid]], device=d.sub.device)
             self.dn[sid].zero_()
             self.dn2[sid].zero_()
+        self.factored = False
+
+    def factor(self, streams: int) -> None:
+        """Forward elimination of every line (k_factor) for the assembled scalar blocks."""
+        s, ng = self.s, self.s.ng
+        launch_concurrent([(self.k_factor, self.layout[sid].dims,
+                            [ng, wp.vec3i(*d.sub.nc), self.layout[sid].la, self.D[sid], self.L[sid], self.U[sid]],
+                            [self.Pv[sid], self.G[sid]], d.sub.device) for sid, d in s.integrator.data.items()],
+                          streams)
+        self.factored = True
 
     def relax(self, rcfg, zebra: bool, rhs: dict | None = None, sweeps: int | None = None) -> int:
         """Line sweeps on the assembled scalar system with right-hand side ``rhs`` (sub id ->
@@ -589,9 +621,10 @@ class SAModel:
         from .implicit import sweep_converged
 
         s, ng = self.s, self.s.ng
-        P = s.integrator.params
         rhs = self.R if rhs is None else rhs
         fixed = sweeps is not None
+        if not self.factored:
+            self.factor(rcfg.line_streams)
         done = 0
         for sweep in range(sweeps if fixed else rcfg.sweeps):
             check = (not fixed) and sweep + 1 >= rcfg.min_sweeps
@@ -599,14 +632,16 @@ class SAModel:
                 for sid in self.dn:
                     wp.copy(self.dn2[sid], self.dn[sid])
             for color in ((0, 1) if zebra else (-1,)):
+                launches = []
                 for sid, d in s.integrator.data.items():
-                    L, m = self.layout[sid], s.metrics[sid]
+                    L = self.layout[sid]
                     out = self.dn[sid] if zebra else self.dn2[sid]
-                    wp.launch(self.k_line, dim=L.dims,
-                              inputs=[d.W, self.nut[sid], m.xc, m.Si, m.Sj, m.Sk, ng, wp.vec3i(*d.sub.nc), L.la,
-                                      L.fcode, P, self.D[sid], self.L[sid], self.U[sid], rhs[sid], self.dn[sid],
-                                      color, L.offset, self.G[sid], self.Y[sid]],
-                              outputs=[out], device=d.sub.device)
+                    n1, n2 = L.dims
+                    launches.append((self.k_line, (n1, (n2 + 1) // 2) if zebra else L.dims,
+                                     [ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, self.L[sid], self.C[sid], self.Pv[sid],
+                                      self.G[sid], rhs[sid], self.dn[sid], color, L.offset, n2, self.Y[sid]],
+                                     [out], d.sub.device))
+                launch_concurrent(launches, rcfg.line_streams)
                 if not zebra:
                     self.dn, self.dn2 = self.dn2, self.dn
                 s.halo.exchange(self.dn, stages=(0,))

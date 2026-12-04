@@ -633,6 +633,41 @@ increment below).
     - A coarsened 2DZP 69×49 equals the 35×25 file.
     - Bitwise partition independence of the V-cycle and of a JFNK + MG run.
     - The same converged C_f/C_D as relax.
+- **Done: line sweeps factored once and run concurrently over sub-blocks** (CRM L2 profile).
+  - *Profile* (A10G, CRM L2, 2.156 M cells, `case_l1.yaml` settings: relax, zebra, adaptive
+    sweeps; 100 iterations in 231.5 s). Mean-flow `k_line` 54.3 % of the GPU time (56 584 calls,
+    2.2 ms each), SA `k_line` 35.0 % (88 044 calls, 0.92 ms each): about 13 mean-flow and 20 SA
+    sweeps per iteration over 22 sub-blocks and 2 colours. nvidia-smi showed SM ~100 % (a kernel
+    is running, not occupancy), memory ~10 %, ~100 W.
+  - *Cause: latency, not arithmetic.* One launch is one sub-block and one colour: a few hundred
+    lines (L1: 256–1024 lines of 48 cells per sub-block), i.e. threads, against ~123 k resident
+    threads on the A10G. Each thread walks its line serially, and every cell paid a 5×5 block
+    inverse and the matrix-free off-line products; the scalar SA sweep took almost half the time
+    of the 5×5 one. In a zebra launch, every other thread of a warp returned at once.
+  - *Changes:*
+    - `k_factor` (mean flow and SA) does the forward elimination once per assembled system and
+      stores the inverted pivots `Dinv` (SA: the pivots `Pv`) and G. `k_line` only substitutes.
+      `relax` factors when `factored` is False; `assemble_operator` and the multigrid
+      `galerkin_dts` (which rewrites the coarse D) reset it.
+    - SA: `k_assemble` stores the six off-line coefficients of each cell (`C`, computed there
+      already), so the SA `k_line` no longer evaluates `face_coefs_s`.
+    - Zebra launches cover only the lines of the colour (t2 = 2 h + parity), so warps are full.
+    - The sub-blocks of one GPU run concurrently on CUDA streams
+      ([parallel/streams.py](../src/wmles_wrap/parallel/streams.py), `rans.line_streams`, default
+      8; 1 = one after the other). The streams wait for the device's current stream, and it waits
+      for them before the halo exchange.
+  - *Results unchanged.* On CPU, every run of the TMR 2DZP plate with SA (1 and 3 partitions,
+    25 iterations: zebra, line-Jacobi, FGMRES on the operator, multigrid solver) is bitwise
+    identical to before. JFNK differs by ~1e-8 (U, ν̃) after 25 iterations: between Krylov
+    products the state stays perturbed (relative ~`fd_epsilon`), and the old SA sweep recomputed
+    its off-line coefficients from that state. Now they come from the assembly, so the SA
+    preconditioner is a fixed operator. Tests: a line-Jacobi sweep from zero, and the first zebra
+    colour, solve their tridiagonal systems exactly (mean flow and SA, 1 and 3 partitions; a broken
+    colour mapping fails it). `gpu_check.py` also compares 4 sub-blocks on streams with sequential
+    launches bit for bit, and times the factorizations.
+  - *Memory:* +128 B/cell in FP32 (`Dinv` 100, SA `C` 24, `Pv` 4).
+  - *To do:* rerun the L2 100-iteration profile and `gpu_check.py` on the A10G. Next candidate if
+    the mean-flow sweep still dominates: store its off-line blocks (4 × 100 B/cell in FP32).
 - Switch from relax to JFNK at a residual drop (relax is cheap and robust early; JFNK pays off
   in the final phase) and an ε/forcing-term (Eisenstat–Walker) study.
 - Krylov memory at m = 10 is 21 FP32 vec5 arrays (420 B/cell, 504 coupled): over the R5 budget of

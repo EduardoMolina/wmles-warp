@@ -62,6 +62,7 @@ import numpy as np
 import warp as wp
 
 from ..grid.block import face_axis
+from ..parallel.streams import launch_concurrent
 from ..precision import MixedPrecision, get_mixed, kernel_factory
 from .integrator import bc_code
 from .kernels import (BC_INFLOW_TOTAL, BC_OUTFLOW, BC_SLIP, BC_WALL_ADIABATIC, BC_WALL_ISOTHERMAL,
@@ -594,6 +595,33 @@ def implicit_kernels(mp: MixedPrecision):
                                                                           p, jc, D, Lo, Up, x, idx)
 
     @wp.kernel(module="unique")
+    def k_factor(
+        ng: int,
+        nc: wp.vec3i,
+        la: int,
+        D: wp.array3d(dtype=m55),
+        Lo: wp.array3d(dtype=m55),
+        Up: wp.array3d(dtype=m55),
+        Dinv: wp.array3d(dtype=m55),
+        G: wp.array3d(dtype=m55),
+    ):
+        """Block-Thomas forward elimination of every line (it depends on the blocks only, so it is
+        done once per assembled system and not in every sweep): Dinv = (D - Lo G_prev)^-1 and
+        G = Dinv Up."""
+        t1, t2 = wp.tid()
+        n = nc[la]
+        Gp = m55()
+        for c in range(n):
+            idx = cell(la, c + ng, t1 + ng, t2 + ng)
+            Dc = D[idx[0], idx[1], idx[2]]
+            if c > 0:
+                Dc = Dc - Lo[idx[0], idx[1], idx[2]] * Gp
+            inv = block_inverse(Dc)
+            Gp = inv * Up[idx[0], idx[1], idx[2]]
+            Dinv[idx[0], idx[1], idx[2]] = inv
+            G[idx[0], idx[1], idx[2]] = Gp
+
+    @wp.kernel(module="unique")
     def k_line(
         W: wp.array3d(dtype=rv5),
         mut: wp.array3d(dtype=rs),
@@ -607,23 +635,28 @@ def implicit_kernels(mp: MixedPrecision):
         fcode: wp.array(dtype=int),
         p: Params,
         jc: v4,
-        D: wp.array3d(dtype=m55),
         Lo: wp.array3d(dtype=m55),
-        Up: wp.array3d(dtype=m55),
+        Dinv: wp.array3d(dtype=m55),
+        G: wp.array3d(dtype=m55),
         rhs: wp.array3d(dtype=v5),
         dq_in: wp.array3d(dtype=v5),
         color: int,
         offset: int,
-        G: wp.array3d(dtype=m55),
+        n2: int,
         Y: wp.array3d(dtype=v5),
         dq_out: wp.array3d(dtype=v5),
     ):
-        t1, t2 = wp.tid()
-        if color >= 0 and (offset + t1 + t2) % 2 != color:
-            return
-        g = s(p.gamma)
+        """One line sweep: the off-line neighbours (latest dq_in) move to the right-hand side, then
+        forward and back substitution with the k_factor elimination. With color >= 0 only the lines
+        of that zebra colour, (offset + t1 + t2) % 2 == color: the launch covers half of the second
+        line index (n2 lines), so the threads of a warp all have a line."""
+        t1, h2 = wp.tid()
+        t2 = h2
+        if color >= 0:
+            t2 = 2 * h2 + (offset + t1 + color) % 2
+            if t2 >= n2:
+                return
         n = nc[la]
-        Gp = m55()
         yp = v5()
         for c in range(n):
             idx = cell(la, c + ng, t1 + ng, t2 + ng)
@@ -649,15 +682,9 @@ def implicit_kernels(mp: MixedPrecision):
                         mf = half * s(mut[idx[0], idx[1], idx[2]] + mut[nb[0], nb[1], nb[2]])
                         K = visc_K(Wi, Wj, S, Vi, Vj, mf, p)
                         r = r - off_vec(Wi, Wj, S, K, dq_in[nb[0], nb[1], nb[2]], jc, p)
-            L = Lo[idx[0], idx[1], idx[2]]
-            Dc = D[idx[0], idx[1], idx[2]]
             if c > 0:
-                Dc = Dc - L * Gp
-                r = r - L * yp
-            inv = block_inverse(Dc)
-            Gp = inv * Up[idx[0], idx[1], idx[2]]
-            yp = inv * r
-            G[idx[0], idx[1], idx[2]] = Gp
+                r = r - Lo[idx[0], idx[1], idx[2]] * yp
+            yp = Dinv[idx[0], idx[1], idx[2]] * r
             Y[idx[0], idx[1], idx[2]] = yp
         x = v5(yp)
         last = cell(la, n - 1 + ng, t1 + ng, t2 + ng)
@@ -697,7 +724,7 @@ def implicit_kernels(mp: MixedPrecision):
         i = wp.tid()
         J[i] = wall_jac(to_s5(W[i]), to_s3(S[i]), p)
 
-    return k_assemble, k_line, k_update, k_apply, k_wall_jac, k_linres
+    return k_assemble, k_factor, k_line, k_update, k_apply, k_wall_jac, k_linres
 
 
 @kernel_factory
@@ -771,6 +798,7 @@ class _Lines:
     D: wp.array
     Lo: wp.array
     Up: wp.array
+    Dinv: wp.array  # line factorization (k_factor): inverted pivots and G = Dinv Up
     G: wp.array
     Y: wp.array
     rhs: wp.array
@@ -788,7 +816,7 @@ class ImplicitSolver:
         self.s = solver
         self.cfg = solver.cfg.rans
         self.mp = get_mixed(solver.prec.name, self.cfg.solve_precision)
-        (self.k_assemble, self.k_line, self.k_update, self.k_apply, self.k_wall_jac,
+        (self.k_assemble, self.k_factor, self.k_line, self.k_update, self.k_apply, self.k_wall_jac,
          self.k_linres) = implicit_kernels(self.mp)
         self.k_rhs, _ = mixed_kernels(self.mp)
         self.k_bad5, self.k_bad1 = check_kernels(self.mp)
@@ -803,6 +831,7 @@ class ImplicitSolver:
             self.cfg.jacobian_entropy_fix_linear)
         self.iteration = 0
         self.last_sweeps = 0
+        self.factored = False  # Dinv, G match the assembled D, Lo, Up (reset by every change of D)
         self.res0 = None
         self.history: list[tuple[int, float, float, np.ndarray]] = []
         sp = self.mp.solve
@@ -813,7 +842,7 @@ class ImplicitSolver:
             z = lambda dt: wp.zeros(sb.padded_shape_cells(ng), dtype=dt, device=sb.device)  # noqa: E731
             self.lines[sid] = _Lines(
                 la=lay.la, dims=lay.dims, offset=lay.offset, fcode=lay.fcode,
-                D=z(sp.mat55), Lo=z(sp.mat55), Up=z(sp.mat55), G=z(sp.mat55), Y=z(sp.vec5),
+                D=z(sp.mat55), Lo=z(sp.mat55), Up=z(sp.mat55), Dinv=z(sp.mat55), G=z(sp.mat55), Y=z(sp.vec5),
                 rhs=z(sp.vec5), dq=z(sp.vec5), dq2=z(sp.vec5), dts=z(sp.scalar))
         self.turb = solver.turbulence
         self.res0_turb = None
@@ -882,6 +911,16 @@ class ImplicitSolver:
                       outputs=[L.D, L.Lo, L.Up, L.dts], device=dev)
             L.dq.zero_()
             L.dq2.zero_()
+        self.factored = False
+
+    def factor(self) -> None:
+        """Forward elimination of every line (k_factor) for the assembled blocks; relax calls it
+        when the blocks changed (assemble_operator, or whoever writes D sets ``factored`` False)."""
+        ng = self.s.ng
+        launch_concurrent([(self.k_factor, L.dims, [ng, wp.vec3i(*d.sub.nc), L.la, L.D, L.Lo, L.Up], [L.Dinv, L.G],
+                            d.sub.device) for sid, d in self.I.data.items() for L in (self.lines[sid],)],
+                          self.cfg.line_streams)
+        self.factored = True
 
     def relax(self, sweeps: int | None = None) -> int:
         """Line relaxation sweeps on the assembled system; the correction ends up in ``dq``. With
@@ -891,6 +930,8 @@ class ImplicitSolver:
         zebra = self.cfg.smoother == "zebra"
         fixed = sweeps is not None
         nmax = sweeps if fixed else self.cfg.sweeps
+        if not self.factored:
+            self.factor()
         done = 0
         for sweep in range(nmax):
             check = (not fixed) and sweep + 1 >= self.cfg.min_sweeps
@@ -898,14 +939,16 @@ class ImplicitSolver:
                 for L in self.lines.values():
                     wp.copy(L.dq2, L.dq)
             for color in ((0, 1) if zebra else (-1,)):
+                launches = []
                 for sid, d in self.I.data.items():
-                    L, m, dev = self.lines[sid], s.metrics[sid], d.sub.device
+                    L, m = self.lines[sid], s.metrics[sid]
                     out = L.dq if zebra else L.dq2
-                    wp.launch(self.k_line, dim=L.dims,
-                              inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, wp.vec3i(*d.sub.nc), L.la, L.fcode,
-                                      P, self.jc, L.D, L.Lo, L.Up,
-                                      L.rhs, L.dq, color, L.offset, L.G, L.Y],
-                              outputs=[out], device=dev)
+                    n1, n2 = L.dims
+                    launches.append((self.k_line, (n1, (n2 + 1) // 2) if zebra else L.dims,
+                                     [d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, wp.vec3i(*d.sub.nc), L.la, L.fcode,
+                                      P, self.jc, L.Lo, L.Dinv, L.G, L.rhs, L.dq, color, L.offset, n2, L.Y],
+                                     [out], d.sub.device))
+                launch_concurrent(launches, self.cfg.line_streams)
                 if not zebra:
                     for L in self.lines.values():
                         L.dq, L.dq2 = L.dq2, L.dq

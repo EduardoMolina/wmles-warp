@@ -233,6 +233,9 @@ class RansCfg:
     min_sweeps: int = 4
     sweep_tolerance: float = 0.02
     solve_precision: str = "float32"  # precision of the linear relaxation (Jacobian blocks, dQ)
+    # CUDA streams over which the line kernels of the sub-blocks on one GPU run concurrently (a
+    # sub-block has too few lines to fill a GPU); 1: one after the other. Results do not depend on it
+    line_streams: int = 8
     cfl_start: float = 5.0
     cfl_max: float = 1.0e4
     ser_exponent: float = 1.0  # CFL = cfl_start * (res0 / res)^ser_exponent, capped by cfl_max
@@ -468,6 +471,8 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("rans: need 1 <= min_sweeps <= sweeps and max_iterations >= 0")
     if cfg.rans.sweep_tolerance < 0:
         raise ConfigError("rans.sweep_tolerance must be >= 0")
+    if cfg.rans.line_streams < 1:
+        raise ConfigError("rans.line_streams must be >= 1")
     if not 0 < cfg.rans.cfl_start <= cfg.rans.cfl_max:
         raise ConfigError("rans: need 0 < cfl_start <= cfl_max")
     if cfg.rans.jacobian_entropy_fix < 0 or cfg.rans.jacobian_entropy_fix_linear < 0:

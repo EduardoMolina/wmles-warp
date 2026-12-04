@@ -80,7 +80,7 @@ def test_loads_conserve_wall_force(tmp_path):
     assert np.allclose(Mn, 2 * q_inf * w.k**2 * M, rtol=1e-10)
 
 
-def test_aeroelastic_loop_and_cl_driver(tmp_path, monkeypatch):
+def test_aeroelastic_loop_and_cl_driver(tmp_path, monkeypatch, caplog):
     """The coupling loop with a mocked flow solve: C_L = 0.1 beta + 0.02 + 5 tip_w (the loads are
     the real wall loads). Converges to the target C_L and to the beam's fixed point."""
     s = _box_case(tmp_path, _box_blocks(), extra={
@@ -110,8 +110,17 @@ def test_aeroelastic_loop_and_cl_driver(tmp_path, monkeypatch):
     assert all(np.array_equal(a, b) for a, b in zip(expect, s.parent_blocks))
     names, tab = ae.wing.station_table(ae.u)
     assert tab.shape == (5, 7) and np.isfinite(tab[1:]).all() and np.isnan(tab[0, 4:]).all()  # root: no LE/TE
+    # deflections beyond 10 % of the semispan warn about the q_inf units
+    assert "outside the linear range" not in caplog.text
+    with caplog.at_level("WARNING", logger="wmles_wrap"):
+        big = 0.2 * ae.wing.semispan / np.abs(ae.u.reshape(-1, 6)[:, :3]).max()
+        ae.check_loads(f, ae.u * big, 0.3)
+    assert "outside the linear range" in caplog.text
     hist = np.loadtxt(s.out_dir / "aeroelastic.dat")
-    assert hist.shape[1] == 10
+    assert hist.shape[1] == 11
+    # beam_lift column: the lift of the converged load vector
+    lift_dir = s.force_axes()[1]
+    assert np.isclose(hist[-1, 10], f.reshape(-1, 6)[:, :3].sum(0) @ lift_dir, rtol=1e-6)
     # restart: the state comes back with the deformed grid and the incidence
     s.write_restart(tmp_path / "r.npz")
     (tmp_path / "re").mkdir()

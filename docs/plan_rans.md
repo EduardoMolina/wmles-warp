@@ -825,7 +825,12 @@ against NASTRAN SOL 101/103.
   7. Stop when max|Δu| / max|u| < `tolerance` and |C_L − target| < `cl_tolerance`, then converge
      the flow on the final shape (`rans.max_iterations`).
 - Output:
-  - `aeroelastic.dat` per cycle: incidence, C_L, C_D, C_M, tip bending and twist, ω, Δu.
+  - `aeroelastic.dat` per cycle: incidence, C_L, C_D, C_M, tip bending and twist, ω, Δu and the
+    lift of the beam load vector.
+  - Each cycle logs that beam lift next to C_L q_inf S_ref in structure units, so a wrong unit of
+    `q_inf` shows in the first cycle. A beam deflection above 10 % of the semispan gives a
+    warning. The first L1 run had q_inf = 1384 (psf read as psi): 144 times the load, with 5.4 in
+    tip bending and −10° tip twist.
   - `deflection.dat` per station: η, bending and twist of the axis node, and of the LE/TE points
     with the streamwise twist atan((w_LE − w_TE)/chord), as measured.
   - `beam_displacements.dat`.
@@ -836,7 +841,8 @@ against NASTRAN SOL 101/103.
   - Junction at y = 120.5 in, just outboard of the wing–fuselage intersection (y = 118.7…120.3).
   - With the beam displacement scaled to a 16 mm model tip bending, L1 keeps positive volumes.
 - Still to do:
-  - q_inf of each NTF/ETW test point.
+  - q_inf of each NTF/ETW test point. Case 2a: 1384 psf = 9.611 psi (the beam is in in and lbf),
+    which should give about 19 mm tip bending and −1° tip twist (beam with quarter-chord loads).
   - Case 2a on L1, then the C_L sweeps on the GPU node, against the NTF/ETW bending and twist and
     the SU2–NASTRAN curves.
 

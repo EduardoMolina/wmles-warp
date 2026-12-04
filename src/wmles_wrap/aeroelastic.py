@@ -210,6 +210,25 @@ class StaticAeroelastic:
             f[self.beam.dofs(g)] += nodal[i]
         return f
 
+    def check_loads(self, f: np.ndarray, u: np.ndarray, cl: float) -> float:
+        """Lift of the beam load vector f [structure force units] (logged with q_inf S_ref, so a unit
+        error in aeroelastic.q_inf shows in the first cycle); warns when the unrelaxed beam response u
+        deflects by more than 10 % of the semispan (outside the linear range)."""
+        lift_dir = self.s.force_axes()[1]
+        lift = float(f.reshape(-1, 6)[:, :3].sum(0) @ lift_dir)
+        ref_area = self.s.cfg.flow.ref_area
+        msg = f"aeroelastic: beam lift {lift:.6g} (structure force units, q_inf = {self.cfg.q_inf:.6g})"
+        if ref_area:
+            qs = self.cfg.q_inf * ref_area * self.wing.k**2
+            msg += f"; C_L q_inf S_ref = {cl * qs:.6g} (q_inf S_ref = {qs:.6g}, S_ref = ref_area k^2)"
+        log.info(msg)
+        dmax = float(np.abs(u.reshape(-1, 6)[:, :3]).max())
+        if dmax > 0.1 * self.wing.semispan:
+            log.warning("aeroelastic: beam deflection %.4g = %.0f %% of the semispan %.4g, outside the linear "
+                        "range: check aeroelastic.q_inf (force / length^2 in the beam units, e.g. psi for an "
+                        "inch-lbf beam)", dmax, 100.0 * dmax / self.wing.semispan, self.wing.semispan)
+        return lift
+
     def _tip(self, u: np.ndarray) -> tuple[float, float]:
         g = self.wing.gids[-1]
         ug = u[self.beam.dofs(g)]
@@ -223,7 +242,7 @@ class StaticAeroelastic:
         hist = out / "aeroelastic.dat"
         if self.cycle == 0:
             hist.write_text("# cycle iteration " + self.angle_name
-                            + " CL CD CMy tip_w tip_twist_deg omega du_rel\n")
+                            + " CL CD CMy tip_w tip_twist_deg omega du_rel beam_lift\n")
         omega = a.omega
         r_prev = None
         prev_angle = prev_cl = None
@@ -234,7 +253,9 @@ class StaticAeroelastic:
             s.run_steady(max_iterations=n, write=False)
             c = s.force_coefficients()
             cl, cd, cmy = float(c[3]), float(c[4]), float(c[10])
-            u_new = self.beam.solve(self.load_vector())
+            f = self.load_vector()
+            u_new = self.beam.solve(f)
+            beam_lift = self.check_loads(f, u_new, cl)
             r = u_new - self.u
             if a.relaxation == "aitken" and r_prev is not None:
                 dr = r - r_prev
@@ -261,7 +282,7 @@ class StaticAeroelastic:
             tw, tt = self._tip(self.u)
             with hist.open("a") as fh:
                 fh.write(f"{self.cycle:5d} {s.step:7d} {self.angle:.8f} {cl:.8f} {cd:.8f} {cmy:.8f} "
-                         f"{tw:.8e} {tt:.8e} {omega:.4f} {du_rel:.4e}\n")
+                         f"{tw:.8e} {tt:.8e} {omega:.4f} {du_rel:.4e} {beam_lift:.8e}\n")
             log.info("aeroelastic cycle %d: %s = %.5f, CL = %.6f, CD = %.6f, tip w = %.5g, tip twist = %.4f deg, "
                      "omega = %.3f, du/u = %.3e", self.cycle, self.angle_name, self.angle, cl, cd, tw, tt, omega,
                      du_rel)

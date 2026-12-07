@@ -11,7 +11,7 @@ import pytest
 from cgns_writer import bc_node, cgns_tree, conn_node, write_tree_hdf5, zone_node
 from wmles_wrap.config import ConfigError, config_from_dict
 from wmles_wrap.grid.patches import Patch, PatchError, split_at_patches
-from wmles_wrap.io.cgns import read_cgns, read_tree
+from wmles_wrap.io.cgns import CGNSError, read_cgns, read_tree
 from wmles_wrap.io.nmf import read_nmf
 from wmles_wrap.io.plot3d import read_plot3d
 from wmles_wrap.solver import Solver
@@ -119,6 +119,37 @@ def test_cgns_hdf5_read(tmp_path):
         xr = got[p.block][idx[:, 0], idx[:, 1], idx[:, 2]]
         xd = got[p.donor][d[:, 0], d[:, 1], d[:, 2]]
         assert np.array_equal(xr, xd)
+
+
+@pytest.mark.parametrize("dbegin, dend", [((5, 1, 1), (1, 1, 4)), ((1, 1, 1), (5, 1, 4))])
+def test_cgns_donor_range_in_ascending_order(tmp_path, dbegin, dend):
+    """Two blocks joined on their jmin faces with i reversed (Transform [-1, -2, 3]). The donor
+    range must start at the node that matches the start of PointRange; DPW-7 grids write it in
+    ascending order instead, which is read with a warning and the same mapping."""
+    x = np.linspace(0.0, 1.0, 5)
+    y = np.linspace(0.0, 0.5, 3)
+    z = np.linspace(0.0, 1.0, 4)
+    A = np.stack(np.meshgrid(x, y, z, indexing="ij"), axis=-1)
+    B = np.stack(np.meshgrid(x[::-1], -y, z, indexing="ij"), axis=-1)  # right-handed: i and y flipped
+    tree = cgns_tree([zone_node("A", A, conns=[conn_node("AB", "B", (1, 1, 1), (5, 1, 4), dbegin, dend, (-1, -2, 3))]),
+                      zone_node("B", B, conns=[conn_node("BA", "A", (1, 1, 1), (5, 1, 4), dbegin, dend, (-1, -2, 3))])])
+    write_tree_hdf5(tmp_path / "g.cgns", tree)
+    got, patches, _ = read_cgns(tmp_path / "g.cgns")
+    itf = [p for p in patches if p.is_interface]
+    assert len(itf) == 2
+    for p in itf:
+        idx = np.stack(np.meshgrid(*[np.arange(l, h + 1) for l, h in zip(p.lo, p.hi)], indexing="ij"), -1).reshape(-1, 3)
+        d = p.map_nodes(idx)
+        assert np.array_equal(got[p.block][tuple(idx.T)], got[p.donor][tuple(d.T)])
+
+
+def test_cgns_donor_range_of_another_size_rejected(tmp_path):
+    A = np.stack(np.meshgrid(np.linspace(0, 1, 5), [0.0, 0.5], [0.0, 1.0], indexing="ij"), axis=-1)
+    tree = cgns_tree([zone_node("A", A, conns=[conn_node("AA", "A", (1, 1, 1), (5, 1, 2), (1, 2, 1), (4, 2, 2),
+                                                         (-1, -2, 3))])])
+    write_tree_hdf5(tmp_path / "g.cgns", tree)
+    with pytest.raises(CGNSError, match="does not map PointRange"):
+        read_cgns(tmp_path / "g.cgns")
 
 
 def test_split_propagates_cuts():

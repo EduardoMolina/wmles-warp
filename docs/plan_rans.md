@@ -419,7 +419,7 @@ increment below).
   adaptive ≤ 128 sweeps, which this grid needs). JFNK on 353×161 not measured yet. Profile (2DZP 13 056, JFNK): 47 %
   preconditioner sweeps, 36 % residual evaluations, 8 % dot products and vector updates.
 
-**CRM L1 start-up (wall flux; [cases/crm/case_l1.yaml](../cases/crm/case_l1.yaml),
+**CRM L1 start-up (wall flux; [cases/crm/DPW5_l1.yaml](../cases/crm/DPW5_l1.yaml),
 [verification/crm_l1.py](../verification/crm_l1.py)).**
 - *Symptom.* The impulsive start (M 0.85, SA, CFL 5) diverged at iteration 4. The same happened
   laminar, at M 0.5 and inviscid, while a uniform free stream with far field everywhere was
@@ -634,7 +634,7 @@ increment below).
     - Bitwise partition independence of the V-cycle and of a JFNK + MG run.
     - The same converged C_f/C_D as relax.
 - **Done: line sweeps factored once and run concurrently over sub-blocks** (CRM L2 profile).
-  - *Profile* (A10G, CRM L2, 2.156 M cells, `case_l1.yaml` settings: relax, zebra, adaptive
+  - *Profile* (A10G, CRM L2, 2.156 M cells, `DPW5_l1.yaml` settings: relax, zebra, adaptive
     sweeps; 100 iterations in 231.5 s). Mean-flow `k_line` 54.3 % of the GPU time (56 584 calls,
     2.2 ms each), SA `k_line` 35.0 % (88 044 calls, 0.92 ms each): about 13 mean-flow and 20 SA
     sweeps per iteration over 22 sub-blocks and 2 colours. nvidia-smi showed SM ~100 % (a kernel
@@ -927,7 +927,7 @@ test input for the R0 CGNS reader. Grid files (`*.p3dfmt`, `*.cgns`) are git-ign
 | 2DCJ coflowing jet | `cases/tmr/2DCJ/` | 3 blocks, 4 levels: 9×17 ×2 + 33×33 up to 65×129 ×2 + 257×257 (finest 129×257 ×2 + 513×513 not downloaded) | Plate C_D, u at three x-stations, u(x) at y = 0 |
 | 2DB bump-in-channel | `cases/tmr/2DB/` | 89×41, 177×81, 353×161 (705×321, 1409×641 not downloaded) | C_f at x = 0.75; Cp, C_f on the bump |
 | NACA 0012 | `cases/tmr/naca0012/` | 113×33, 225×65, 449×129, 897×257 (1793×513 optional) | C_L, C_D, Cp at α = 0°, 10°, 15° |
-| CRM wing-body | `cases/crm/` | DPW-5 common structured family: L1 (0.64M cells, 5 zones, CGNS and Plot3D; `case_l1.yaml`, fixed α, used to develop the R4 multigrid) | DPW-5/6 SA results, NTF/Ames data |
+| CRM wing-body | `cases/crm/` | DPW-5 common structured family: L1 (0.64M cells, 5 zones, CGNS and Plot3D; `DPW5_l1.yaml`, fixed α, used to develop the R4 multigrid); DPW-7 L1 `L1.T.LoQ.A300.MB5` (5.11M cells, 5 zones, CGNS, point-matched; `DPW7_l1.yaml`, DPW-5 flow settings so far; its i-reversed donor ranges are written in ascending order and reordered by the reader) | DPW-5/6 SA results, NTF/Ames data |
 
 Also useful:
 - The TMR SA MMS (R2).

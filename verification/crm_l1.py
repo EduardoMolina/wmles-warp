@@ -39,7 +39,7 @@ def forces(s):
 
 
 def run(iterations: int, rans: dict | None = None, partitions: int = 1, out: str | None = None):
-    d = yaml.safe_load((CASE / "case_l1.yaml").read_text())
+    d = yaml.safe_load((CASE / "DPW5_l1.yaml").read_text())
     d["rans"].update({"max_iterations": iterations, **(rans or {})})
     d["parallel"]["partitions"] = partitions
     d["run"]["log_every"] = 10

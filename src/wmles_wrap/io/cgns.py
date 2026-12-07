@@ -14,12 +14,15 @@ links) raise :class:`CGNSError`.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 from ..grid.patches import Patch, PatchError, face_of_range, transform_from_cgns
+
+log = logging.getLogger(__name__)
 
 ADF_BLOCK = 4096
 _NUMPY = {"I4": "i4", "I8": "i8", "U4": "u4", "U8": "u8", "R4": "f4", "R8": "f8", "C1": "u1", "B1": "u1"}
@@ -188,6 +191,18 @@ def read_tree(path: str | Path) -> Node:
 
 # ---- CGNS interpretation -------------------------------------------------------------------
 
+def _orient_donor(M: np.ndarray, s: np.ndarray, e: np.ndarray, ds: np.ndarray, de: np.ndarray):
+    """Donor range start (0-based) consistent with the Transform matrix M, for files that write
+    PointRangeDonor in ascending order instead of start-to-end as PointRange maps (seen in
+    DPW-7 grids with a reversed i). None if the donor extents do not match the transformed range.
+    The interfaces are matched geometrically afterwards, so a wrong reading cannot go unnoticed."""
+    d = M @ (e - s)
+    if not np.array_equal(np.abs(d), np.abs(de - ds)):
+        return None
+    lo = np.minimum(ds, de)
+    return np.where(d >= 0, lo, lo + np.abs(d))
+
+
 def _range(node: Node | None, what: str) -> tuple[np.ndarray, np.ndarray]:
     if node is None or node.data is None:
         raise CGNSError(f"{what}: missing PointRange")
@@ -286,10 +301,15 @@ def read_cgns(path: str | Path, base: str | None = None):
                 try:
                     face = face_of_range(lo, hi, nn)
                     M, A0, B0 = transform_from_cgns(T, s, ds)
+                    if not np.array_equal(M @ (e - s) + ds, de):
+                        ds = _orient_donor(M, s, e, ds, de)
+                        if ds is None:
+                            raise CGNSError(f"{what}: Transform {T} does not map PointRange onto PointRangeDonor")
+                        log.warning("%s: PointRangeDonor is not ordered as the Transform %s maps PointRange; "
+                                    "using the donor range starting at %s (1-based)", what, T, (ds + 1).tolist())
+                        M, A0, B0 = transform_from_cgns(T, s, ds)
                 except PatchError as err:
                     raise CGNSError(f"{what}: {err}") from None
-                if not np.array_equal(M @ (e - s) + ds, de):
-                    raise CGNSError(f"{what}: Transform {T} does not map PointRange onto PointRangeDonor")
                 patches.append(Patch(zi, face, tuple(int(v) for v in lo), tuple(int(v) for v in hi),
                                      donor=index[donor], M=M, A0=A0, B0=B0))
     return blocks, patches, [z.name for z in zones]

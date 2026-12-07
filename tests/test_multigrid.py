@@ -140,7 +140,7 @@ def test_crm_wing_body_levels():
     path = ROOT / "cases" / "crm"
     if not (path / "L1.T.rev01.cgns").exists():
         pytest.skip("CRM L1 grid not present")
-    d = yaml.safe_load((path / "case_l1.yaml").read_text())
+    d = yaml.safe_load((path / "DPW5_l1.yaml").read_text())
     d["rans"]["multigrid"] = {"levels": 6}
     d["rans"]["turbulence"] = "none"
     s = Solver(config_from_dict(d, case_dir=path))

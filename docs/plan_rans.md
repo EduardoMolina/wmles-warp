@@ -666,8 +666,44 @@ increment below).
     colour mapping fails it). `gpu_check.py` also compares 4 sub-blocks on streams with sequential
     launches bit for bit, and times the factorizations.
   - *Memory:* +128 B/cell in FP32 (`Dinv` 100, SA `C` 24, `Pv` 4).
-  - *To do:* rerun the L2 100-iteration profile and `gpu_check.py` on the A10G. Next candidate if
-    the mean-flow sweep still dominates: store its off-line blocks (4 × 100 B/cell in FP32).
+  - *A10G rerun* ([results/gpu_check_cuda0.json](../verification/results/gpu_check_cuda0.json),
+    [results/profile.out](../verification/results/profile.out)). Still race-free: relax, FGMRES and
+    the multigrid solver are bitwise repeatable, identical for 1 and 4 partitions, and identical on
+    streams and in sequence.
+    - 128³ box (ms, before → after): mean-flow sweep 11.4 → 6.5, SA sweep 2.7 → 1.1, plus the
+      factorizations once per assembly (4.7 mean flow, 0.2 SA). Relax iteration 145 → 121, FGMRES
+      198 → 174, Krylov preconditioner 57 → 28, multigrid L0 sweep 11.4 → 5.9. The V(2,2) cycle
+      with 20 coarse sweeps takes 54 ms, and an outer iteration takes 158 ms with the multigrid
+      solver and 212 ms with FGMRES + multigrid. Device memory with JFNK is 1966 B/cell (+140), and
+      2105 with JFNK + multigrid.
+    - CRM L2, 100 iterations: the call counts are unchanged (56 584 mean-flow and 88 044 SA
+      `k_line` calls), so the iteration path is the same. SA `k_line` went from 0.92 to 0.23 ms per
+      launch, but the mean-flow `k_line` only went from 2.2 to 2.0 ms and is now 72 % of the summed
+      kernel time (161 s, was ~229 s). **100 iterations now take 55.0 s (was 231.5 s): 4.2×.**
+      Most of that gain is concurrency: the summed kernel time is 2.9× the wall time, so on
+      average about three sub-block kernels run at once.
+    - *Reading:* one zebra launch takes about the same time on every sub-block (1.7–2.6 ms, while
+      the assembly varies 3×), and on the box a 4096-line colour of 128 cells takes ~3.2 ms. So a
+      launch is the serial latency of one line, ~25 µs per cell, and does not depend on the number
+      of lines. Removing the block inverse from the sweep (now in `k_factor`) barely changed this
+      latency, so the cost per cell was the four matrix-free off-line products (`visc_K` +
+      `off_vec`), which the line's thread evaluated one after the other.
+    - Other costs per iteration: 7.9 k kernel launches, two thirds of them halo `copy_direct`
+      (~2.6 µs each on the GPU; one launch per donor–receiver pair). Their host cost will matter
+      once the sweeps are short. Wall distance takes 4.4 s once at setup (`k_select`, up to 0.48 s
+      per block).
+- **Done: off-line right-hand side out of the serial line solve** (instead of storing the off-line
+  blocks, which would have cost 4 × 100 B/cell in FP32). The off-line products only read `dq_in`,
+  not the line's own solution. `k_offrhs` computes Y = rhs − Σ off-line products with one thread
+  per cell of the colour, coalesced along k. `k_line` then only substitutes (Lo, Dinv, G), and Y
+  holds its forward result as before. The two kernels form one chain on the sub-block's stream
+  (`launch_concurrent` takes lists). No memory is added, and the results are bitwise identical:
+  same operations in the same order (CPU: 2DZP plate, zebra 1 and 3 partitions, line-Jacobi,
+  FGMRES on the operator, multigrid solver, and Couette with the line axis j).
+  - *To do:* rerun `gpu_check.py` and the L2 profile on the A10G (wall time of the 100
+    iterations, against 55.0 s before this change). Expected: the mean-flow sweep becomes
+    ~2× faster on the box, and more on L2, where the GPU is under-filled. If the halo launches then
+    dominate, fuse each device's `copy_direct` pairs into one launch.
 - Switch from relax to JFNK at a residual drop (relax is cheap and robust early; JFNK pays off
   in the final phase) and an ε/forcing-term (Eisenstat–Walker) study.
 - Krylov memory at m = 10 is 21 FP32 vec5 arrays (420 B/cell, 504 coupled): over the R5 budget of

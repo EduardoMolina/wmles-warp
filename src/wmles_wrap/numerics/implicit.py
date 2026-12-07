@@ -37,9 +37,10 @@ blocks act on temperature, not on rho E: heat conduction couples the energy equa
 rho u through T. Other physical BCs are explicit (ghost dQ = 0).
 
 Relaxation along lines (the parent block's line axis, kept whole by the partitioner): one thread
-per line runs a block-tridiagonal Thomas solve with the stored 5x5 line blocks; the four
-off-line neighbours, and line neighbours across block interfaces, enter the right-hand side
-through matrix-free products O_f dQ_j with the latest available dQ_j. ``zebra`` colours lines by
+per line runs a block-tridiagonal Thomas solve with the stored 5x5 line blocks (factored once per
+assembly, so a sweep only substitutes); the four off-line neighbours, and line neighbours across
+block interfaces, enter the right-hand side through matrix-free products O_f dQ_j with the latest
+available dQ_j, evaluated one thread per cell before the serial line solve (``k_offrhs``). ``zebra`` colours lines by
 the parity of their parent-block off-line indices (red-black line Gauss-Seidel, in place);
 ``line_jacobi`` uses the previous sweep everywhere. dQ ghosts across interfaces are exchanged
 after every colour/sweep, so the iteration does not depend on the partitioning.
@@ -622,7 +623,7 @@ def implicit_kernels(mp: MixedPrecision):
             G[idx[0], idx[1], idx[2]] = Gp
 
     @wp.kernel(module="unique")
-    def k_line(
+    def k_offrhs(
         W: wp.array3d(dtype=rv5),
         mut: wp.array3d(dtype=rs),
         Si: wp.array3d(dtype=rv3),
@@ -635,21 +636,74 @@ def implicit_kernels(mp: MixedPrecision):
         fcode: wp.array(dtype=int),
         p: Params,
         jc: v4,
-        Lo: wp.array3d(dtype=m55),
-        Dinv: wp.array3d(dtype=m55),
-        G: wp.array3d(dtype=m55),
         rhs: wp.array3d(dtype=v5),
         dq_in: wp.array3d(dtype=v5),
         color: int,
         offset: int,
         n2: int,
         Y: wp.array3d(dtype=v5),
+    ):
+        """Right-hand side of a line sweep, one thread per cell: Y = rhs minus the off-line
+        neighbours and the line neighbours across interfaces/partition faces (latest dq_in). These
+        products do not depend on the line's own solution, so they are taken out of the serial
+        k_line. Launch dims (n, n1, h2) with the line axis la < 2, (n1, h2, n) with la = 2, so the
+        fastest thread index runs along k (contiguous); zebra colours as in k_line."""
+        x0, x1, x2 = wp.tid()
+        t1 = x1
+        h2 = x2
+        c = x0
+        if la == 2:
+            t1 = x0
+            h2 = x1
+            c = x2
+        t2 = h2
+        if color >= 0:
+            t2 = 2 * h2 + (offset + t1 + color) % 2
+            if t2 >= n2:
+                return
+        idx = cell(la, c + ng, t1 + ng, t2 + ng)
+        r = rhs[idx[0], idx[1], idx[2]]
+        Wi = to_s5(W[idx[0], idx[1], idx[2]])
+        Vi = s(vol[idx[0], idx[1], idx[2]])
+        for a in range(3):
+            for side in range(2):
+                nb = wp.vec3i(idx[0], idx[1], idx[2])
+                if side == 0:
+                    nb[a] = nb[a] - 1
+                else:
+                    nb[a] = nb[a] + 1
+                inside = nb[a] >= ng and nb[a] < ng + nc[a]
+                code = fcode[2 * a + side]
+                # skip line neighbours inside the block (in the line solve) and physical boundaries
+                # (folded into D or explicit)
+                use = (not (a == la and inside)) and (inside or code < 0)
+                if use:
+                    S = face_S(Si, Sj, Sk, idx, a, side)
+                    Wj = to_s5(W[nb[0], nb[1], nb[2]])
+                    Vj = s(vol[nb[0], nb[1], nb[2]])
+                    mf = half * s(mut[idx[0], idx[1], idx[2]] + mut[nb[0], nb[1], nb[2]])
+                    K = visc_K(Wi, Wj, S, Vi, Vj, mf, p)
+                    r = r - off_vec(Wi, Wj, S, K, dq_in[nb[0], nb[1], nb[2]], jc, p)
+        Y[idx[0], idx[1], idx[2]] = r
+
+    @wp.kernel(module="unique")
+    def k_line(
+        nc: wp.vec3i,
+        ng: int,
+        la: int,
+        Lo: wp.array3d(dtype=m55),
+        Dinv: wp.array3d(dtype=m55),
+        G: wp.array3d(dtype=m55),
+        color: int,
+        offset: int,
+        n2: int,
+        Y: wp.array3d(dtype=v5),
         dq_out: wp.array3d(dtype=v5),
     ):
-        """One line sweep: the off-line neighbours (latest dq_in) move to the right-hand side, then
-        forward and back substitution with the k_factor elimination. With color >= 0 only the lines
-        of that zebra colour, (offset + t1 + t2) % 2 == color: the launch covers half of the second
-        line index (n2 lines), so the threads of a warp all have a line."""
+        """One line sweep after k_offrhs (Y = the right-hand side of each line): forward and back
+        substitution with the k_factor elimination, Y holding the forward result. With color >= 0
+        only the lines of that zebra colour, (offset + t1 + t2) % 2 == color: the launch covers half
+        of the second line index (n2 lines), so the threads of a warp all have a line."""
         t1, h2 = wp.tid()
         t2 = h2
         if color >= 0:
@@ -660,28 +714,7 @@ def implicit_kernels(mp: MixedPrecision):
         yp = v5()
         for c in range(n):
             idx = cell(la, c + ng, t1 + ng, t2 + ng)
-            r = rhs[idx[0], idx[1], idx[2]]
-            Wi = to_s5(W[idx[0], idx[1], idx[2]])
-            Vi = s(vol[idx[0], idx[1], idx[2]])
-            for a in range(3):
-                for side in range(2):
-                    nb = wp.vec3i(idx[0], idx[1], idx[2])
-                    if side == 0:
-                        nb[a] = nb[a] - 1
-                    else:
-                        nb[a] = nb[a] + 1
-                    inside = nb[a] >= ng and nb[a] < ng + nc[a]
-                    code = fcode[2 * a + side]
-                    # skip line neighbours inside the block (in the line solve) and physical boundaries
-                    # (folded into D or explicit)
-                    use = (not (a == la and inside)) and (inside or code < 0)
-                    if use:
-                        S = face_S(Si, Sj, Sk, idx, a, side)
-                        Wj = to_s5(W[nb[0], nb[1], nb[2]])
-                        Vj = s(vol[nb[0], nb[1], nb[2]])
-                        mf = half * s(mut[idx[0], idx[1], idx[2]] + mut[nb[0], nb[1], nb[2]])
-                        K = visc_K(Wi, Wj, S, Vi, Vj, mf, p)
-                        r = r - off_vec(Wi, Wj, S, K, dq_in[nb[0], nb[1], nb[2]], jc, p)
+            r = Y[idx[0], idx[1], idx[2]]
             if c > 0:
                 r = r - Lo[idx[0], idx[1], idx[2]] * yp
             yp = Dinv[idx[0], idx[1], idx[2]] * r
@@ -724,7 +757,7 @@ def implicit_kernels(mp: MixedPrecision):
         i = wp.tid()
         J[i] = wall_jac(to_s5(W[i]), to_s3(S[i]), p)
 
-    return k_assemble, k_factor, k_line, k_update, k_apply, k_wall_jac, k_linres
+    return k_assemble, k_factor, k_offrhs, k_line, k_update, k_apply, k_wall_jac, k_linres
 
 
 @kernel_factory
@@ -816,8 +849,8 @@ class ImplicitSolver:
         self.s = solver
         self.cfg = solver.cfg.rans
         self.mp = get_mixed(solver.prec.name, self.cfg.solve_precision)
-        (self.k_assemble, self.k_factor, self.k_line, self.k_update, self.k_apply, self.k_wall_jac,
-         self.k_linres) = implicit_kernels(self.mp)
+        (self.k_assemble, self.k_factor, self.k_offrhs, self.k_line, self.k_update, self.k_apply,
+         self.k_wall_jac, self.k_linres) = implicit_kernels(self.mp)
         self.k_rhs, _ = mixed_kernels(self.mp)
         self.k_bad5, self.k_bad1 = check_kernels(self.mp)
         # CFL cap after a non-finite linear correction (retried at a tenth of the CFL); it doubles
@@ -944,10 +977,15 @@ class ImplicitSolver:
                     L, m = self.lines[sid], s.metrics[sid]
                     out = L.dq if zebra else L.dq2
                     n1, n2 = L.dims
-                    launches.append((self.k_line, (n1, (n2 + 1) // 2) if zebra else L.dims,
-                                     [d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, wp.vec3i(*d.sub.nc), L.la, L.fcode,
-                                      P, self.jc, L.Lo, L.Dinv, L.G, L.rhs, L.dq, color, L.offset, n2, L.Y],
-                                     [out], d.sub.device))
+                    h2 = (n2 + 1) // 2 if zebra else n2
+                    nl, nc = d.sub.nc[L.la], wp.vec3i(*d.sub.nc)
+                    # the off-line right-hand side, one thread per cell, then the serial substitution
+                    # (a chain: in order on the sub-block's stream)
+                    launches.append([(self.k_offrhs, (n1, h2, nl) if L.la == 2 else (nl, n1, h2),
+                                      [d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, nc, L.la, L.fcode, P, self.jc,
+                                       L.rhs, L.dq, color, L.offset, n2], [L.Y], d.sub.device),
+                                     (self.k_line, (n1, h2), [nc, ng, L.la, L.Lo, L.Dinv, L.G, color, L.offset, n2],
+                                      [L.Y, out], d.sub.device)])
                 launch_concurrent(launches, self.cfg.line_streams)
                 if not zebra:
                     for L in self.lines.values():

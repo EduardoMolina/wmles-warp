@@ -24,24 +24,28 @@ def _streams(device, n: int) -> list:
 
 def launch_concurrent(launches, max_streams: int) -> None:
     """``launches``: (kernel, dim, inputs, outputs, device) tuples whose kernels write disjoint
-    memory. Those on a CUDA device run round-robin on up to ``max_streams`` streams, ordered after
-    the device's current stream, which waits for them; with ``max_streams`` <= 1, a single launch
-    on the device, or a CPU device, they launch in order on the current stream."""
+    memory, or lists of such tuples (one device) that must run in order: a chain stays on one
+    stream. Those on a CUDA device run round-robin on up to ``max_streams`` streams, ordered after
+    the device's current stream, which waits for them; with ``max_streams`` <= 1, a single item on
+    the device, or a CPU device, they launch in order on the current stream."""
     groups: dict[str, list] = {}
     for item in launches:
-        groups.setdefault(str(wp.get_device(item[4])), []).append(item)
-    for items in groups.values():
-        dev = wp.get_device(items[0][4])
-        n = min(max_streams, len(items))
+        chain = item if isinstance(item, list) else [item]
+        groups.setdefault(str(wp.get_device(chain[0][4])), []).append(chain)
+    for chains in groups.values():
+        dev = wp.get_device(chains[0][0][4])
+        n = min(max_streams, len(chains))
         if not dev.is_cuda or n <= 1:
-            for kernel, dim, inputs, outputs, _ in items:
-                wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=dev)
+            for chain in chains:
+                for kernel, dim, inputs, outputs, _ in chain:
+                    wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=dev)
             continue
         main = wp.get_stream(dev)
         streams = _streams(dev, n)
         for st in streams:
             st.wait_stream(main)
-        for i, (kernel, dim, inputs, outputs, _) in enumerate(items):
-            wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=dev, stream=streams[i % n])
+        for i, chain in enumerate(chains):
+            for kernel, dim, inputs, outputs, _ in chain:
+                wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=dev, stream=streams[i % n])
         for st in streams:
             main.wait_stream(st)

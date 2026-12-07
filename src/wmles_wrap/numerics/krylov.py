@@ -38,7 +38,7 @@ After a ``jfnk`` solve the state is restored exactly. The primitives, gradients 
 left in the integrator are those of the last perturbed residual evaluation (relative change ~
 fd_epsilon); nothing after the solve reads them before the next residual evaluation, except the
 segregated SA operator assembly with ``operator``, which does not perturb. During the solve the
-mean-flow preconditioner sweeps read them too (the off-line products of ``k_line``); the SA sweeps
+mean-flow preconditioner sweeps read them too (the off-line products of ``k_offrhs``); the SA sweeps
 use the off-line coefficients stored at assembly.
 """
 

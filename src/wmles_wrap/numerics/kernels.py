@@ -111,6 +111,7 @@ def make_kernels(prec: Precision):
         muscl_kappa: scalar  # unlimited kappa-scheme: 1/3 third-order upwind-biased (CFL3D), 0 Fromm, -1 upwind
         fix_linear: scalar  # Harten entropy fix on the entropy/shear waves (fraction of a), Roe-MUSCL
         steady: int  # 1: steady solver (solver.mode rans): smooth far-field inflow/outflow switch
+        qcr: scalar  # C_cr1 of the quadratic constitutive relation (SA-QCR2000: 0.3; 0: Boussinesq)
 
     # ---- thermodynamics -----------------------------------------------------------------
     @wp.func
@@ -630,6 +631,14 @@ def make_kernels(prec: Precision):
             kappa = p.cp * (mu / p.prandtl + mt / p.prandtl_t)
             div = gu[0, 0] + gu[1, 1] + gu[2, 2]
             tau = mue * (gu + wp.transpose(gu)) - (two_thirds * mue * div) * wp.identity(n=3, dtype=scalar)
+            if p.qcr > zero and mt > zero:
+                # QCR2000 (Spalart 2000): tau_t,ij -= C_cr1 (O_ik tau_t,jk + O_jk tau_t,ik) with
+                # O = 2 W / sqrt(du_m/dx_n du_m/dx_n), W the rotation tensor; = C_cr1 (O tau_t - tau_t O)
+                gn = wp.sqrt(wp.ddot(gu, gu))
+                if gn > tiny:
+                    tt = mt * (gu + wp.transpose(gu)) - (two_thirds * mt * div) * wp.identity(n=3, dtype=scalar)
+                    om = (gu - wp.transpose(gu)) / gn
+                    tau = tau - p.qcr * (om * tt - tt * om)
             ts = tau * Sf
             fv = vec5(zero, ts[0], ts[1], ts[2], wp.dot(ts, uf) + kappa * wp.dot(gt, Sf))
             # wall-modeled faces: modeled traction tau_w * t and heat flux Q = k dT/dn (n into the

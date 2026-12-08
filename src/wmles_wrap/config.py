@@ -219,10 +219,37 @@ class MultigridCfg:
 
 
 @dataclass
+class ForceCriterionCfg:
+    """One force/moment stopping criterion (rans.force_convergence): satisfied when the half-range
+    (max - min) / 2 of ``field`` over the last ``window`` iterations is <= ``tolerance`` (divided
+    by the window's mean |field| with ``relative``)."""
+
+    field: str = "CL"  # a force-monitor column (Solver.FORCE_COLUMNS: Fx .. CMz)
+    tolerance: float = 1.0e-5
+    window: int = 200  # iterations
+    relative: bool = False
+
+
+@dataclass
+class ForceConvergenceCfg:
+    """Stop the steady iterations once every criterion holds at the same iteration (or when the
+    residual has dropped by rans.tolerance, whichever comes first)."""
+
+    criteria: list[ForceCriterionCfg] = field(default_factory=list)
+    every: int = 1  # force sample interval (iterations); every sample is a row of forces.dat
+
+
+SA_TURBULENCE = ("sa", "sa-rc", "sa-qcr2000", "sa-rc-qcr2000")
+
+
+@dataclass
 class RansCfg:
     """Steady implicit solver (solver.mode: rans). The residual precision is numerics.precision."""
 
-    turbulence: str = "none"  # none: laminar | sa: negative Spalart-Allmaras (numerics/sa.py)
+    # none: laminar | sa: negative Spalart-Allmaras (numerics/sa.py), with the TMR corrections
+    # -rc (Spalart-Shur rotation/curvature, f_r1 on the production) and/or -qcr2000 (quadratic
+    # constitutive relation, C_cr1 = 0.3, in the turbulent stress): sa-rc, sa-qcr2000, sa-rc-qcr2000
+    turbulence: str = "none"
     nut_inf_ratio: float = 3.0  # free-stream nu tilde / nu (NASA TMR: 3)
     smoother: str = "zebra"  # zebra (red-black line Gauss-Seidel) | line_jacobi
     # linear sweeps per outer iteration: stop when max|dQ_new - dQ_old| <= sweep_tolerance max|dQ|
@@ -268,8 +295,11 @@ class RansCfg:
     fd_epsilon: float = 1.0e-7  # jfnk: largest perturbation of Q relative to the free-stream scales
     krylov_stall: float = 0.99  # a cycle with less drop takes the preconditioner (defect-correction) step
     multigrid: MultigridCfg = field(default_factory=MultigridCfg)
+    force_convergence: ForceConvergenceCfg = field(default_factory=ForceConvergenceCfg)
 
 
+# force monitor columns (Solver.force_coefficients, forces.dat)
+FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
 VOLUME_FIELDS = ("rho", "u", "v", "w", "p", "T", "mach", "wall_distance", "nut", "mut")
 SURFACE_FIELDS = ("yplus", "cf", "cp", "ch", "p", "T", "q")
 
@@ -461,7 +491,7 @@ def _validate(cfg: CaseConfig) -> None:
         if len(p.translation) != 3:
             raise ConfigError(f"periodic[{i}].translation must have 3 components")
     choice(cfg.solver.mode, ("les", "rans"), "solver.mode")
-    choice(cfg.rans.turbulence, ("none", "sa"), "rans.turbulence")
+    choice(cfg.rans.turbulence, ("none",) + SA_TURBULENCE, "rans.turbulence")
     if cfg.rans.nut_inf_ratio < 0:
         raise ConfigError("rans.nut_inf_ratio must be >= 0")
     choice(cfg.rans.smoother, ("zebra", "line_jacobi"), "rans.smoother")
@@ -503,6 +533,17 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("rans.relax_limit must be in (0, 1)")
     if cfg.rans.turbulence != "none" and cfg.solver.mode != "rans":
         raise ConfigError("rans.turbulence needs solver.mode: rans")
+    fc = cfg.rans.force_convergence
+    if fc.criteria and cfg.solver.mode != "rans":
+        raise ConfigError("rans.force_convergence needs solver.mode: rans")
+    if fc.every < 1:
+        raise ConfigError("rans.force_convergence.every must be >= 1")
+    for i, c in enumerate(fc.criteria):
+        choice(c.field, FORCE_COLUMNS, f"rans.force_convergence.criteria[{i}].field")
+        if c.tolerance <= 0 or c.window < 1:
+            raise ConfigError(f"rans.force_convergence.criteria[{i}]: need tolerance > 0 and window >= 1")
+        if c.field.startswith("C") and cfg.flow.ref_area is None:
+            raise ConfigError(f"rans.force_convergence.criteria[{i}]: coefficient {c.field} needs flow.ref_area")
     if cfg.solver.mode == "rans":
         if cfg.sgs.model != "none":
             raise ConfigError("solver.mode: rans needs sgs.model: none")

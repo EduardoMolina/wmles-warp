@@ -77,6 +77,10 @@ At 64³ the curves move toward the DNS, but none has converged: all peak about 1
 | Implicit solver on a GPU: correctness, data races, timings, memory | `gpu_check.py` | to be run on a g5 (A10G) and g6e (L40S); CPU smoke test passes |
 | Impermeable-wall flux (roe_muscl): wall/slip faces carry (0, p_w S, 0), p_w of the reflecting-wall Riemann problem; its linearization in the implicit operator | `tests/test_wall_flux.py` | face flux equals the formula to 1e-13 (compression and expansion walls); operator wall term equals the finite-difference Jacobian to 1e-6 on both branches and at u.n = 0 |
 | Non-finite linear correction retried at a tenth of the CFL | `tests/test_implicit.py::test_nonfinite_linear_correction_is_retried_at_lower_cfl` | the state never sees the NaN; same converged solution |
+| SA-RC f_r1 (Green-Gauss DS/Dt = u·∇S) vs analytic f_r1 of a quadratic velocity field; QCR2000 face flux vs the formula | `tests/test_sa_variants.py` | f_r1 to 1e-11 on a uniform grid; QCR momentum and energy flux differences to 1e-12; plain SA bitwise unchanged (all earlier regressions) |
+| TMR NACA 0012 SA-RC validation, α = 0/10/15°, family II.4 | `sa_naca0012.py --turbulence sa-rc` | see below |
+| TMR 3D supersonic square duct (3DSSD), SA-QCR2000 validation, M = 3.9 | `sa_duct.py` | see below |
+| Force/moment stopping criterion (`rans.force_convergence`): half-range window, sampling, all criteria together | `tests/test_sa_variants.py` | stop iteration equals a brute-force evaluation; NACA 0012 II.7 stops on C_L 1e-5 / C_D 1e-6 (window 40) after 156 instead of 356 iterations, C_L within 5e-6 of the converged value |
 | CRM wing-body, DPW-5 grid L1 (development, fixed alpha = 2.5 deg, `cfl_max` 200) | `crm_l1.py` | 300 iterations without CFL retries, residual drop 1.6e-5 (limiter plateau), C_L 0.569, C_D 0.0345 (not a DPW result: no C_L driver, unconverged, coarsest grid) |
 
 All TMR runs use `numerics.flux: roe_muscl` with `numerics.limiter: none` (unlimited κ = 1/3 MUSCL, as
@@ -159,3 +163,44 @@ TMR infinite-grid bounds (2nd-order turbulence advection): C_L 1.0909–1.0911, 
 C_Dp 0.006060–0.006070, C_Dv 0.006205–0.006206, C_m 0.00676–0.00680. On II.4 C_L agrees with CFL3D on
 the same grid to 0.003 %, C_D to 0.4 % (pressure 0.3 %, viscous 0.5 % below), C_m to 0.2 %; the viscous
 drag is consistently 0.5–2 % below CFL3D's. II.4: 39 min on one CPU core.
+
+TMR NACA 0012 with SA-RC (`sa_naca0012.py --levels 4 --alpha 0,10,15 --turbulence sa-rc`; TMR
+naca0012_val_sarc.html). The TMR codes ran the validation 897×257 grid; family II.4 has the same size
+and far field (500 c) but a finer trailing edge, and TMR states that no numerics family is identical
+to the validation grid, so the SA → SA-RC change on the same grid is the sharper check. CFL3D from
+`n0012clcd_cfl3d_sa(rc).dat` (point-vortex far field on); α = 0 stalls near a 1e-9 residual drop but
+its forces are converged to 1e-8 after ~2000 of the 3000 iterations:
+
+| α | C_L | CFL3D | C_D | CFL3D | NTS | FUN3D | ΔC_L SA→RC | CFL3D | ΔC_D SA→RC | CFL3D | iterations |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0° | 0 | 0 | 0.007896 | 0.007926 | 0.00792 | 0.00790 | – | – | −2.6 % | −3.3 % | 3000 |
+| 10° | 1.09119 | 1.09474 | 0.011796 | 0.011794 | 0.01193 | 0.01191 | +0.0027 | +0.0038 | −4.2 % | −4.2 % | 855 |
+| 15° | 1.54964 | 1.55603 | 0.020743 | 0.020662 | 0.02043 | 0.02099 | +0.0091 | +0.0099 | −2.7 % | −2.7 % | 1113 |
+
+C_D is within 0.4 % of CFL3D at every angle. The C_L offset (−0.004 to −0.006) is the grid: plain SA
+on II.4 has the same offset against CFL3D's SA (1.08848 vs 1.09091 at 10°, 1.54059 vs 1.54610 at 15°).
+On II.7 all four variants converge to 1e-10 in 356–415 iterations (regression in
+`tests/test_sa_variants.py`).
+
+TMR 3DSSD with SA-QCR2000 (`sa_duct.py`; Davis & Gessner 1989): M = 3.9, Re = 508 000 per duct width D,
+T = 520 R, quarter duct 52 D long (supersonic inflow, extrapolation outflow, adiabatic walls y, z = 0,
+symmetry y, z = D/2). Our 241×41×41 (coarsest TMR grid, 384 000 cells) against FUN3D SA-QCR2000 (first-
+order turbulence advection, as ours) on the next grid, 481×81×81, and its finest; centreline u/a∞ at
+y = z = D/2, C_D = quarter-duct wall drag / (q∞ D²). Both runs stopped on the C_D criterion (half-range
+2e-6 over 100 iterations), residual drop ~3e-6, 46–49 min on one CPU core:
+
+| | u/a (x/D = 40) | u/a (x/D = 50) | C_D | max μ_t/μ∞ | iterations |
+|---|---|---|---|---|---|
+| ours SA-QCR2000, 241 | 3.4163 | 3.0382 | 0.09505 | 1664 | 480 |
+| ours SA (Boussinesq), 241 | 3.4625 | 3.0987 | 0.09233 | 1667 | 510 |
+| FUN3D SA-QCR2000, 481 | 3.4120 | 3.0080 | 0.09526 | 1654 | – |
+| FUN3D SA-QCR2000, finest (1.6e9 nodes) | 3.4187 | 3.0133 | 0.09551 | 1660 | – |
+
+QCR2000 produces the corner vortex pair (in-plane velocity up to 0.028 a∞ at x/D = 50, 0.003 with
+Boussinesq SA), which brings the diagonal u/u_CL profile and the near-corner C_f onto FUN3D and the
+experiment; Boussinesq SA misses both and its centreline velocity is 3 % high at x/D = 50
+(`results/sa_duct_241_sa-qcr2000.png`, `results/sa_duct_241_sa.png`). Open: near the wall centre
+(2z/D → 1) FUN3D's C_f dips to 1.82e-3 and ours keeps rising (2.16e-3 at the last cell), to be checked
+on the 481 grid on the GPU (`cases/tmr/3DSSD/case_saqcr.yaml`). The duct needs `rans.jacobian:
+rusanov`: the Roe implicit operator diverges within ~20 iterations of the M = 3.9 start even at CFL 2
+(laminar too).

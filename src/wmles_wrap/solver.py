@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
-from .config import FACE_NAMES, CaseConfig, volume_fields
+from .config import FACE_NAMES, FORCE_COLUMNS, CaseConfig, volume_fields
 from .grid.block import SubBlock
 from .grid.coarsen import alignment, coarsen_grid, coarsen_subs, coarsening_plan
 from .grid.connectivity import (
@@ -155,7 +155,7 @@ class Solver:
         self.init_freestream()
         self.turbulence = None
         self.integrator = Integrator(self)
-        if cfg.solver.mode == "rans" and cfg.rans.turbulence == "sa" and self.level == 0:
+        if cfg.solver.mode == "rans" and cfg.rans.turbulence.startswith("sa") and self.level == 0:
             from .numerics.sa import SAModel
 
             self.turbulence = SAModel(self)
@@ -324,7 +324,7 @@ class Solver:
         return xf, S
 
     # ---- force monitor ------------------------------------------------------------------------
-    FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
+    FORCE_COLUMNS = FORCE_COLUMNS
 
     def force_axes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(drag, lift, side) unit vectors: drag along the free stream, lift = flow.lift_axis made
@@ -360,6 +360,15 @@ class Solver:
 
     def _log_forces(self, step: int | None = None) -> str:
         """Append a row (step, time, FORCE_COLUMNS) to forces.dat; returns a summary for the log."""
+        return self._force_summary(self._force_row(step))
+
+    def _force_row(self, step: int | None = None) -> np.ndarray:
+        """FORCE_COLUMNS of the current state, appended to forces.dat as (step, time, columns); a
+        second call at the same step (steady runs: log line and convergence sample) reuses the row."""
+        step = self.step if step is None else step
+        cached = getattr(self, "_last_force", None)
+        if cached is not None and cached[0] == step and cached[1] == self.time:
+            return cached[2]
         c = self.force_coefficients()
         path = self.out_dir / "forces.dat"
         new = not path.exists()
@@ -369,8 +378,11 @@ class Solver:
                 fh.write("# step time " + " ".join(self.FORCE_COLUMNS)
                          + "  (all wall faces, nondimensional; moments about flow.moment_center; "
                            "time 0 in steady runs)\n")
-            fh.write(f"{self.step if step is None else step} {self.time:.10e} "
-                     + " ".join(f"{v:.10e}" for v in c) + "\n")
+            fh.write(f"{step} {self.time:.10e} " + " ".join(f"{v:.10e}" for v in c) + "\n")
+        self._last_force = (step, self.time, c)
+        return c
+
+    def _force_summary(self, c: np.ndarray) -> str:
         return (f"  CL {c[3]:.5f} CD {c[4]:.5f} CM {c[10]:.5f}" if self.cfg.flow.ref_area
                 else f"  F {c[0]:.4e} {c[1]:.4e} {c[2]:.4e}")
 
@@ -460,23 +472,55 @@ class Solver:
         self.write_restart(self.out_dir / "restart_final.npz")
 
     def run_steady(self) -> bool:
-        """Implicit pseudo-time iterations to a steady state (numerics/implicit.py). Writes the
-        convergence history (convergence.dat), the final field and a restart."""
+        """Implicit pseudo-time iterations to a steady state (numerics/implicit.py): until the
+        residual has dropped by rans.tolerance, every rans.force_convergence criterion holds
+        (post/convergence.py) or rans.max_iterations. Writes the convergence history
+        (convergence.dat), the force history (forces.dat: every log line and force sample), the
+        final field and a restart. Returns True unless the iteration limit stopped the run."""
         from .numerics.implicit import ImplicitSolver
+        from .post.convergence import ForceConvergence
 
         if getattr(self, "implicit", None) is None:
             self.implicit = ImplicitSolver(self)
-        monitor = None
+        imp = self.implicit
+        fc = ForceConvergence(self.cfg.rans.force_convergence)
+        if fc and not self.has_walls():
+            raise ValueError("rans.force_convergence needs wall boundaries (forces are integrated over walls)")
+        monitor = stop = None
+        sampled = {}  # iteration -> all criteria hold (each due iteration enters the windows once)
+
+        def sample() -> bool:
+            it = imp.iteration
+            if it not in sampled:
+                sampled.clear()
+                sampled[it] = fc.add(it, self._force_row(step=it))
+            return sampled[it]
+
         if self.has_walls():
-            if self.implicit.iteration == 0:  # fresh run: start a new force history
+            if imp.iteration == 0:  # fresh run: start a new force history
                 (self.out_dir / "forces.dat").unlink(missing_ok=True)
-            monitor = lambda: self._log_forces(step=self.implicit.iteration)  # noqa: E731
-        converged = self.implicit.run(log_every=self.cfg.run.log_every,
-                                      history_file=self.out_dir / "convergence.dat", monitor=monitor)
-        self.step = self.implicit.iteration
-        log.info("steady solver %s after %d iterations (residual drop %.3e)",
-                 "converged" if converged else "stopped", self.step,
-                 self.implicit.history[-1][2] / self.implicit.res0 if self.implicit.history else float("nan"))
+                self._last_force = None
+
+            def monitor():
+                if fc.due(imp.iteration):
+                    sample()  # the status in the log line includes this iteration
+                text = self._force_summary(self._force_row(step=imp.iteration))
+                return text + (f"  [{fc.status()}]" if fc else "")
+
+        if fc:
+            def stop():
+                return fc.due(imp.iteration) and sample()
+
+        converged = imp.run(log_every=self.cfg.run.log_every, history_file=self.out_dir / "convergence.dat",
+                            monitor=monitor, stop=stop)
+        self.step = imp.iteration
+        drop = imp.history[-1][2] / imp.res0 if imp.history else float("nan")
+        if imp.stop_reason == "stop":
+            log.info("steady solver: forces converged after %d iterations (residual drop %.3e): %s",
+                     self.step, drop, fc.status())
+        else:
+            log.info("steady solver %s after %d iterations (residual drop %.3e)",
+                     "converged" if converged else "stopped", self.step, drop)
         self.write_output()
         self.write_restart(self.out_dir / "restart_final.npz")
         return converged

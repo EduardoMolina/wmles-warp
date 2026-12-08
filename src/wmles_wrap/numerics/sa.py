@@ -21,6 +21,18 @@ Boundary ghosts: walls -nut_i (nut = 0 on the wall), slip +nut_i, far field/infl
 the flow enters and the first cell where it leaves (blended smoothly in u_n/a over 0.05),
 outflow/extrapolation the first cell.
 
+Corrections (rans.turbulence sa-rc, sa-qcr2000, sa-rc-qcr2000; NASA TMR SA page):
+    RC (Spalart-Shur rotation/curvature, Shur et al. AIAA J. 38(5) 2000): the production becomes
+    c_b1 (f_r1 - f_t2) S~ nut, with
+        f_r1 = (1 + c_r1) 2 r* / (1 + r*) [1 - c_r3 atan(c_r2 r~)] - c_r1,   r* = S / Omega,
+        r~ = 2 Omega_ik S_jk DS_ij/Dt / D^4,   D^2 = (S^2 + Omega^2) / 2,
+    S^2 = 2 S_ij S_ij, Omega^2 = 2 Omega_ij Omega_ij (no frame rotation), c_r1 = 1, c_r2 = 12,
+    c_r3 = 1. DS_ij/Dt = u . grad S_ij (steady: the time derivative is dropped) by Green-Gauss on
+    the cell gradients, (1/V) sum_f (S_j - S_i)/2 (u_i . S_f) over the faces to interior and
+    interface neighbours (zero difference across physical boundaries). f_r1 is a cell field
+    (k_rotation, refreshed by every residual()); the negative-SA branch (nut < 0) is unchanged.
+    QCR2000: in the turbulent stress of the mean-flow viscous flux (kernels.py k_flux, Params.qcr).
+
 Implicit step (after the mean-flow update, same pseudo-time step and line structure): scalar
 backward Euler, (V/dtau + dRes/dnut) dnut = R_nut, with upwind convection, frozen-coefficient
 diffusion (coefficients clipped at 0), and the positive part of the full d(D - P)/dnut (finite
@@ -43,11 +55,30 @@ from .reductions import SumSquares
 CB1, SIGMA, CB2, KAPPA = 0.1355, 2.0 / 3.0, 0.622, 0.41
 CW2, CW3, CV1, CT3, CT4, CN1, CV2, CV3 = 0.3, 2.0, 7.1, 1.2, 0.5, 16.0, 0.7, 0.9
 CW1 = CB1 / KAPPA**2 + (1.0 + CB2) / SIGMA
+CR1, CR2, CR3 = 1.0, 12.0, 1.0  # SA-RC
 
 
-def sa_source_numpy(nt, om, nu, d):
-    """P - D (numpy, float64), identical to the kernel's source_value (verification)."""
-    nt, om, nu, d = (np.asarray(a, dtype=np.float64) for a in (nt, om, nu, d))
+def sa_rotation_numpy(G, DS):
+    """f_r1 of SA-RC (numpy, float64) from the velocity gradient G[..., i, j] = du_i/dx_j and
+    DS[..., i, j] = DS_ij/Dt; identical to the kernel's rotation_function (verification)."""
+    G, DS = np.asarray(G, dtype=np.float64), np.asarray(DS, dtype=np.float64)
+    Gt = np.swapaxes(G, -1, -2)
+    S, W = 0.5 * (G + Gt), 0.5 * (G - Gt)
+    s2 = 2.0 * np.einsum("...ij,...ij->...", S, S)
+    w2 = 2.0 * np.einsum("...ij,...ij->...", W, W)
+    d2 = 0.5 * (s2 + w2)
+    ok = d2 > 1e-30
+    d2s = np.where(ok, d2, 1.0)
+    rt = 2.0 * np.einsum("...ik,...jk,...ij->...", W, S, DS) / d2s / d2s
+    sa, wa = np.sqrt(s2), np.sqrt(w2)
+    rstar2 = 2.0 * sa / np.where(ok, sa + wa, 1.0)  # 2 r* / (1 + r*)
+    fr1 = (1.0 + CR1) * rstar2 * (1.0 - CR3 * np.arctan(CR2 * rt)) - CR1
+    return np.where(ok, fr1, 1.0)
+
+
+def sa_source_numpy(nt, om, nu, d, fr1=1.0):
+    """P - D (numpy, float64), identical to the kernel's source_value (verification); fr1: SA-RC."""
+    nt, om, nu, d, fr1 = (np.asarray(a, dtype=np.float64) for a in (nt, om, nu, d, fr1))
     kd2 = KAPPA**2 * d * d
     chi = nt / nu
     fv1 = chi**3 / (chi**3 + CV1**3)
@@ -59,7 +90,7 @@ def sa_source_numpy(nt, om, nu, d):
     r = np.where(st > 1e-30, np.minimum(nt / np.where(st > 1e-30, st, 1.0) / kd2, 10.0), 10.0)
     g = r + CW2 * (r**6 - r)
     fw = g * ((1 + CW3**6) / (g**6 + CW3**6)) ** (1 / 6)
-    pos = CB1 * (1 - ft2) * st * nt - (CW1 * fw - CB1 / KAPPA**2 * ft2) * (nt / d) ** 2
+    pos = CB1 * (fr1 - ft2) * st * nt - (CW1 * fw - CB1 / KAPPA**2 * ft2) * (nt / d) ** 2
     neg = CB1 * (1 - CT3) * om * nt + CW1 * (nt / d) ** 2
     return np.where(nt >= 0, pos, neg)
 
@@ -78,6 +109,7 @@ def sa_kernels(mp: MixedPrecision):
     cw1, cw2, cw3, cv1 = rs(CW1), rs(CW2), rs(CW3), rs(CV1)
     ct3, ct4, cn1, cv2, cv3 = rs(CT3), rs(CT4), rs(CN1), rs(CV2), rs(CV3)
     cw3_6 = rs(CW3**6)
+    cr1, cr2, cr3 = rs(CR1), rs(CR2), rs(CR3)
     cv1_3 = rs(CV1**3)
     rmax = rs(10.0)
     smooth_bc = rs(0.05)
@@ -140,8 +172,23 @@ def sa_kernels(mp: MixedPrecision):
         return S
 
     @wp.func
-    def source_value(nt: rs, om: rs, nu: rs, d: rs):
-        """P - D of the negative SA model."""
+    def rotation_function(G: mat33, DS: mat33):
+        """f_r1 of SA-RC from G_ij = du_i/dx_j and DS_ij/Dt (1 where the flow has no gradients)."""
+        Sm = half * (G + wp.transpose(G))
+        Wm = half * (G - wp.transpose(G))
+        s2 = two * wp.ddot(Sm, Sm)
+        w2 = two * wp.ddot(Wm, Wm)
+        d2 = half * (s2 + w2)
+        f = one
+        if d2 > tiny:
+            rt = two * wp.ddot(Wm * Sm, DS) / d2 / d2  # sum_ij (W S)_ij DS_ij = W_ik S_jk DS_ij (S symmetric)
+            sa = wp.sqrt(s2)
+            f = (one + cr1) * (two * sa / (sa + wp.sqrt(w2))) * (one - cr3 * wp.atan(cr2 * rt)) - cr1
+        return f
+
+    @wp.func
+    def source_value(nt: rs, om: rs, nu: rs, d: rs, fr1: rs):
+        """P - D of the negative SA model; fr1: SA-RC rotation function (1: standard SA)."""
         kd2 = kappa * kappa * d * d
         src = rs(0.0)
         if nt >= zero:
@@ -158,21 +205,21 @@ def sa_kernels(mp: MixedPrecision):
                 r = wp.min(nt / (st * kd2), rmax)
             g = r + cw2 * (wp.pow(r, rs(6.0)) - r)
             fw = g * wp.pow((one + cw3_6) / (wp.pow(g, rs(6.0)) + cw3_6), sixth)
-            src = cb1 * (one - ft2) * st * nt - (cw1 * fw - cb1 / (kappa * kappa) * ft2) * (nt / d) * (nt / d)
+            src = cb1 * (fr1 - ft2) * st * nt - (cw1 * fw - cb1 / (kappa * kappa) * ft2) * (nt / d) * (nt / d)
         else:
             src = cb1 * (one - ct3) * om * nt + cw1 * (nt / d) * (nt / d)
         return src
 
     @wp.func
-    def source(nt: rs, W: rv5, G: mat33, d: rs, p: Params):
+    def source(nt: rs, W: rv5, G: mat33, d: rs, fr1: rs, p: Params):
         """(P - D, max(-d(P - D)/dnut, 0)); the derivative by a float64 one-sided difference, so
         f_w(r(nut)), S~(nut) and f_t2 are included (dropping them under-estimates the destruction
         derivative near walls by more than half and the iteration oscillates at high CFL)."""
         om = wp.length(rv3(G[2, 1] - G[1, 2], G[0, 2] - G[2, 0], G[1, 0] - G[0, 1]))
         nu = nu_lam(W, p)
-        src = source_value(nt, om, nu, d)
+        src = source_value(nt, om, nu, d, fr1)
         h = fd_rel * (wp.abs(nt) + nu)
-        dsrc = (source_value(nt + h, om, nu, d) - src) / h
+        dsrc = (source_value(nt + h, om, nu, d, fr1) - src) / h
         return wp.vector(src, wp.max(-dsrc, zero))
 
     @wp.func
@@ -297,6 +344,42 @@ def sa_kernels(mp: MixedPrecision):
         mut[i, j, k] = m
 
     @wp.kernel(module="unique")
+    def k_rotation(
+        W: wp.array3d(dtype=rv5),
+        GU: wp.array3d(dtype=mat33),
+        Si: wp.array3d(dtype=rv3),
+        Sj: wp.array3d(dtype=rv3),
+        Sk: wp.array3d(dtype=rv3),
+        vol: wp.array3d(dtype=rs),
+        ng: int,
+        nc: wp.vec3i,
+        fcode: wp.array(dtype=int),
+        fr1: wp.array3d(dtype=rs),
+    ):
+        """SA-RC f_r1 per interior cell; DS/Dt = u . grad S by Green-Gauss on the cell gradients
+        (interior and interface neighbours; no contribution across physical boundaries)."""
+        a0, b0, c0 = wp.tid()
+        idx = wp.vec3i(a0 + ng, b0 + ng, c0 + ng)
+        Wi = W[idx[0], idx[1], idx[2]]
+        ui = rv3(Wi[1], Wi[2], Wi[3])
+        G = GU[idx[0], idx[1], idx[2]]
+        Si_ = half * (G + wp.transpose(G))
+        acc = mat33()
+        for a in range(3):
+            for side in range(2):
+                nb = wp.vec3i(idx[0], idx[1], idx[2])
+                if side == 0:
+                    nb[a] = nb[a] - 1
+                else:
+                    nb[a] = nb[a] + 1
+                inside = nb[a] >= ng and nb[a] < ng + nc[a]
+                if inside or fcode[2 * a + side] < 0:
+                    Gn = GU[nb[0], nb[1], nb[2]]
+                    S = face_S(Si, Sj, Sk, idx, a, side)
+                    acc = acc + (half * wp.dot(ui, S)) * (half * (Gn + wp.transpose(Gn)) - Si_)
+        fr1[a0, b0, c0] = rotation_function(G, acc / vol[idx[0], idx[1], idx[2]])
+
+    @wp.kernel(module="unique")
     def k_residual(
         W: wp.array3d(dtype=rv5),
         GU: wp.array3d(dtype=mat33),
@@ -307,6 +390,7 @@ def sa_kernels(mp: MixedPrecision):
         Sj: wp.array3d(dtype=rv3),
         Sk: wp.array3d(dtype=rv3),
         vol: wp.array3d(dtype=rs),
+        fr1: wp.array3d(dtype=rs),
         ng: int,
         p: Params,
         Rn: wp.array3d(dtype=rs),
@@ -329,7 +413,7 @@ def sa_kernels(mp: MixedPrecision):
                 c = face_coefs(Wi, W[nb[0], nb[1], nb[2]], nti, ntj, xi, xc[nb[0], nb[1], nb[2]], S, p)
                 acc = acc + (c[1] - c[0]) * (ntj - nti)
         V = vol[idx[0], idx[1], idx[2]]
-        src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], p)
+        src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], fr1[a0, b0, c0], p)
         Rn[a0, b0, c0] = acc + V * src[0]
 
     # ---- implicit step --------------------------------------------------------------------------
@@ -345,6 +429,7 @@ def sa_kernels(mp: MixedPrecision):
         Sj: wp.array3d(dtype=rv3),
         Sk: wp.array3d(dtype=rv3),
         vol: wp.array3d(dtype=rs),
+        fr1: wp.array3d(dtype=rs),
         cfl: rs,
         ng: int,
         nc: wp.vec3i,
@@ -404,7 +489,7 @@ def sa_kernels(mp: MixedPrecision):
                         lo = off
                     else:
                         up = off
-        src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], p)
+        src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], fr1[a0, b0, c0], p)
         diag = diag + V * src[1]
         Dn[idx[0], idx[1], idx[2]] = s(diag)
         Ln[idx[0], idx[1], idx[2]] = s(lo)
@@ -498,7 +583,7 @@ def sa_kernels(mp: MixedPrecision):
         a0, b0, c0 = wp.tid()
         nut[a0 + ng, b0 + ng, c0 + ng] = nut[a0 + ng, b0 + ng, c0 + ng] + rs(dn[a0 + ng, b0 + ng, c0 + ng])
 
-    return k_ghost, k_mut, k_residual, k_assemble, k_factor, k_line, k_update
+    return k_ghost, k_mut, k_rotation, k_residual, k_assemble, k_factor, k_line, k_update
 
 
 class SAModel:
@@ -509,8 +594,10 @@ class SAModel:
 
         self.s = solver
         self.mp = solver_mixed(solver)
-        (self.k_ghost, self.k_mut, self.k_residual, self.k_assemble, self.k_factor, self.k_line,
+        (self.k_ghost, self.k_mut, self.k_rotation, self.k_residual, self.k_assemble, self.k_factor, self.k_line,
          self.k_update) = sa_kernels(self.mp)
+        model = solver.cfg.rans.turbulence
+        self.rc = model in ("sa-rc", "sa-rc-qcr2000")  # rotation/curvature correction (f_r1 field)
         g = solver.gas
         self.nut_inf = solver.cfg.rans.nut_inf_ratio * float(g.mu(np.float64(1.0))) / 1.0  # rho_inf = 1
         ng = solver.ng
@@ -522,12 +609,14 @@ class SAModel:
         self._sumsq: SumSquares | None = None  # residual norm reduction, built on first use
         self.nut, self.R, self.D, self.L, self.U, self.Pv, self.G, self.Y, self.dn, self.dn2 = ({} for _ in range(10))
         self.C = {}  # off-line coefficients per cell (k_assemble -> k_line)
+        self.fr1 = {}  # SA-RC f_r1 per interior cell (1 without RC), from the last residual()
         self.factored = False  # Pv, G match the assembled D, L, U
         for sb in solver.subs:
             pad = sb.padded_shape_cells(ng)
             dev = sb.device
             self.nut[sb.id] = wp.full(pad, rp.scalar(self.nut_inf), dtype=rp.scalar, device=dev)
             self.R[sb.id] = wp.zeros(sb.nc, dtype=rp.scalar, device=dev)
+            self.fr1[sb.id] = wp.full(sb.nc, rp.scalar(1.0), dtype=rp.scalar, device=dev)
             for arr in (self.D, self.L, self.U, self.Pv, self.G, self.Y, self.dn, self.dn2):
                 arr[sb.id] = wp.zeros(pad, dtype=sp.scalar, device=dev)
             self.C[sb.id] = wp.zeros(pad, dtype=wp.types.vector(6, sp.scalar), device=dev)
@@ -561,13 +650,16 @@ class SAModel:
 
     # ---- residual and implicit step -----------------------------------------------------------
     def residual(self) -> None:
-        """R_nut at the state of the last Integrator.rhs (ghosts, W, GU are current)."""
+        """R_nut at the state of the last Integrator.rhs (ghosts, W, GU are current); with SA-RC
+        also f_r1 (used by the next assemble)."""
         s, ng = self.s, self.s.ng
         dw = s.wall_distance().d
+        if self.rc:
+            self.rotation()
         for sid, d in s.integrator.data.items():
             m = s.metrics[sid]
             wp.launch(self.k_residual, dim=d.sub.nc,
-                      inputs=[d.W, d.GU, self.nut[sid], dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, ng,
+                      inputs=[d.W, d.GU, self.nut[sid], dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid], ng,
                               s.integrator.params], outputs=[self.R[sid]], device=d.sub.device)
             if self.source_fn is not None:
                 if sid not in self._src:
@@ -576,6 +668,15 @@ class SAModel:
                     self._src[sid] = (v * np.asarray(self.source_fn(xc)).reshape(d.sub.nc))
                 self.R[sid] = wp.array((self.R[sid].numpy() + self._src[sid]).astype(self.mp.residual.np_dtype),
                                        dtype=self.mp.residual.scalar, device=d.sub.device)
+
+    def rotation(self) -> None:
+        """SA-RC f_r1 at the state of the last Integrator.rhs (W, GU current)."""
+        s, ng = self.s, self.s.ng
+        for sid, d in s.integrator.data.items():
+            m = s.metrics[sid]
+            wp.launch(self.k_rotation, dim=d.sub.nc,
+                      inputs=[d.W, d.GU, m.Si, m.Sj, m.Sk, m.vol, ng, wp.vec3i(*d.sub.nc), self.layout[sid].fcode],
+                      outputs=[self.fr1[sid]], device=d.sub.device)
 
     def residual_norm(self) -> float:
         if self._sumsq is None:
@@ -598,7 +699,8 @@ class SAModel:
         for sid, d in s.integrator.data.items():
             L, m = self.layout[sid], s.metrics[sid]
             wp.launch(self.k_assemble, dim=d.sub.nc,
-                      inputs=[d.W, d.GU, self.nut[sid], d.mut, dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, rs(cfl), ng,
+                      inputs=[d.W, d.GU, self.nut[sid], d.mut, dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid],
+                              rs(cfl), ng,
                               wp.vec3i(*d.sub.nc), L.la, L.fcode, P],
                       outputs=[self.D[sid], self.L[sid], self.U[sid], self.C[sid]], device=d.sub.device)
             self.dn[sid].zero_()

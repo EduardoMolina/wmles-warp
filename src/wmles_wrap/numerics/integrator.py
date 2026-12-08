@@ -208,6 +208,7 @@ class Integrator:
         P.muscl_kappa = sc(num.muscl_kappa)
         P.fix_linear = sc(num.entropy_fix_linear)
         P.steady = 1 if cfg.solver.mode == "rans" else 0
+        P.qcr = sc(0.3 if cfg.solver.mode == "rans" and cfg.rans.turbulence.endswith("qcr2000") else 0.0)
         return P
 
     def _alloc(self, sb: SubBlock) -> _SubData:

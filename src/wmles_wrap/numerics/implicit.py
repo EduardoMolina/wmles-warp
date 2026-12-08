@@ -1089,14 +1089,17 @@ class ImplicitSolver:
             ok = ok and h[4] <= self.cfg.tolerance * self.res0_turb
         return ok
 
-    def run(self, max_iterations: int | None = None, log_every: int = 10, history_file=None, monitor=None) -> bool:
-        """Iterate until the residual has dropped by ``rans.tolerance`` (returns True) or the
-        iteration limit is reached. The last norm is that of the final state. ``monitor()`` is
-        called at every log line (and after the last iteration) and returns text for it (the
-        force monitor)."""
+    def run(self, max_iterations: int | None = None, log_every: int = 10, history_file=None, monitor=None,
+            stop=None) -> bool:
+        """Iterate until the residual has dropped by ``rans.tolerance`` or ``stop()`` (called after
+        every iteration, e.g. the force-convergence test) returns True (returns True; the reason is
+        in ``stop_reason``: "residual" or "stop"), or the iteration limit is reached. The last norm
+        is that of the final state. ``monitor()`` is called at every log line (and after the last
+        iteration) and returns text for it (the force monitor)."""
         n = self.cfg.max_iterations if max_iterations is None else max_iterations
         t0 = _time.perf_counter()
         converged = False
+        self.stop_reason = None
         logged = -1
         for _ in range(n):
             res = self.iterate()
@@ -1119,7 +1122,10 @@ class ImplicitSolver:
             if not (math.isfinite(res) and math.isfinite(rt)):
                 raise FloatingPointError(f"residual is {res} (nut {rt}) at iteration {self.iteration}")
             if self.converged():
-                converged = True
+                converged, self.stop_reason = True, "residual"
+                break
+            if stop is not None and stop():
+                converged, self.stop_reason = True, "stop"
                 break
         if monitor is not None and self.iteration != logged and self.iteration > 0:
             monitor()  # the final state

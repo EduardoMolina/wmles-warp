@@ -24,7 +24,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R2 | Dissipative steady residual, then the SA model (negative-SA) | done (branch `rans-r2`) |
 | R3 | TMR verification: flat plate (2DZP), coflowing jet (2DCJ), bump (2DB), then NACA 0012 | in progress (branch `rans-r3`): TMR open BCs, unlimited κ-MUSCL; 2DZP, 2DB, 2DCJ, NACA 0012 α = 10° done (2DB ~0.5 % offsets open) |
 | R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels, M2 transfers, M3 coarse operators and M4 cycle (linear solver and FGMRES preconditioner) done, M5 (measurements) next |
-| R5 | Production steady RANS: NASA CRM (DPW-5/6) | not started |
+| R5 | Production steady RANS: NASA CRM (DPW-5/6) | started (branch `rans-r4`): force/moment stopping criterion; SA-RC and SA-QCR2000, validated on TMR NACA 0012 (SA-RC) and 3DSSD (SA-QCR2000) |
 | R6 | Dual-time stepping (URANS) | not started |
 | R7 | DDES / IDDES | not started |
 | R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), then general surface → volume | not started |
@@ -739,6 +739,25 @@ increment below).
   - Deep convergence: the van Albada limiter plateaus near a 1e-5 drop at the shock (limiter
     freezing or a smoother limiter), and the transonic CFL ramp (`cfl_max` 200 on L1).
   - A C_L driver that adjusts α to reach the target C_L.
+  - Done: stopping on forces and moments (`rans.force_convergence`, `post/convergence.py`). Each
+    criterion is a force-monitor column, a tolerance and a window in iterations; it holds when the
+    half-range (max − min)/2 over the window is ≤ the tolerance (optionally relative to the mean
+    |value|), Flow360's definition. The run stops when all criteria hold at the same sample or on
+    the residual drop. NACA 0012 II.7: 156 instead of 356 iterations for C_L 1e-5 / C_D 1e-6; the
+    3DSSD runs stop on C_D near a 3e-6 residual drop.
+  - Done: the SA variants DPW uses, `rans.turbulence: sa-rc | sa-qcr2000 | sa-rc-qcr2000` (TMR
+    definitions). RC: f_r1 multiplies the production, c_b1 (f_r1 − f_t2) S̃ ν̃, with the steady
+    DS_ij/Dt = u·∇S_ij from Green-Gauss on the cell gradients (no difference across physical
+    boundaries), a cell field refreshed by every SA residual evaluation (so JFNK differences it);
+    negative-SA branch unchanged. QCR2000 (C_cr1 = 0.3): in the turbulent stress of the mean-flow
+    viscous flux, energy work term included; not in the approximate implicit operator. Validation
+    (verification/README.md): NACA 0012 SA-RC at α = 0/10/15° on family II.4 (C_D within 0.4 % of
+    CFL3D, SA → SA-RC changes match CFL3D's); 3DSSD SA-QCR2000 on 241×41×41 (centreline u within
+    1 %, C_D within 0.2 % of FUN3D on 481×81×81; corner vortices and diagonal profile as FUN3D and
+    the experiment). Open: the 481 duct on the GPU; C_f near the duct-wall centre.
+  - The Roe implicit operator (`jacobian: auto` with `roe_muscl`) diverges in the M = 3.9 duct
+    start-up even at CFL 2; `jacobian: rusanov` is robust there. To be understood before supersonic
+    or strongly transonic production runs.
   - Force and moment breakdown by component (wing, fuselage).
 - **Memory:** the estimate below (about 700 B/cell, about 30 M cells per A10G and 60 M per L40S) is
   too low: the R4 code measures ~1950 B/cell on the A10G (~2100 on the CPU) with JFNK and

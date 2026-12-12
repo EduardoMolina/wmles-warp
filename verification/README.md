@@ -278,6 +278,31 @@ In parentheses: relative difference from the LFD value (BDF2 symbol). At 0.001 r
 subiteration tolerance (1e-4 per step); above that it grows with the amplitude, about quadratically in C_L and
 more slowly in C_M (shock motion). An LFD solution takes 325 vectors and 11 s, six URANS periods 430 s (CPU).
 
+**II.6 (14 336 cells), M 0.6, α 1° (subsonic), k = 0.2.**
+
+| | C_L | C_M |
+|---|---|---|
+| k = 0: LFD | 8.11694 | 0.08736 |
+| k = 0: steady solutions at ±1e-4 rad | 8.12022 (4e-4) | 0.08665 (8e-3) |
+| LFD, s = iω | 4.97877 − 0.64440i | 0.09689 − 0.32008i |
+| LFD, BDF2 symbol, 32 steps per period | 4.96606 − 0.62413i | 0.09675 − 0.32432i |
+| URANS, amplitude 0.001 rad | 4.96785 − 0.62549i (4e-4) | 0.09608 − 0.32410i (2e-3) |
+
+The static C_M slope about c/4 is small: its difference of 7e-4 is 1e-4 of the lift slope. 616 vectors and 66 s for
+the LFD solution, 2477 s for the URANS run.
+
+**II.6, M 0.15, α 0: frequency sweep against Theodorsen's flat plate** (incompressible, inviscid: the trend, not a
+reference value). The steady state stopped at 400 iterations with a residual drop of 3.7e-10.
+
+| k | pitch C_L: LFD | Theodorsen | pitch C_M: LFD | Theodorsen | plunge C_L: LFD | Theodorsen |
+|---|---|---|---|---|---|---|
+| 0 | 6.476 | 6.283 | 0.006 | 0 | 0 | 0 |
+| 0.05 | 5.860 − 0.560i | 5.749 − 0.378i | 0.012 − 0.050i | 0.002 − 0.079i | −0.084 − 0.580i | −0.066 − 0.571i |
+| 0.1 | 5.346 − 0.514i | 5.320 − 0.246i | 0.023 − 0.106i | 0.006 − 0.157i | −0.202 − 1.043i | −0.154 − 1.045i |
+| 0.2 | 4.670 − 0.001i | 4.746 + 0.358i | 0.051 − 0.227i | 0.024 − 0.314i | −0.338 − 1.772i | −0.223 − 1.829i |
+| 0.4 | 3.965 + 1.302i | 4.090 + 1.791i | 0.125 − 0.480i | 0.094 − 0.628i | −0.071 − 2.936i | 0.176 − 3.142i |
+| 0.8 | 3.049 + 3.799i | 3.062 + 4.567i | 0.375 − 0.989i | 0.377 − 1.257i | 2.293 − 5.078i | 2.850 − 5.571i |
+
 ### CRM L1 (`lfd_flutter.py`)
 
 Smoke test only, not a result: 300 steady iterations on the jig shape (C_L 0.566 and still moving by ±0.004,

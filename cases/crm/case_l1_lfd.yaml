@@ -1,0 +1,69 @@
+# NASA CRM wing-body, DPW-5 L1 grid: generalized aerodynamic forces of the first five modes of the NTF
+# model beam (linearized frequency domain solver) about the static aeroelastic Case 2a solution, and p-k
+# flutter. Everything above `modes:` is case_l1_aero.yaml, except numerics.entropy_fix_linear.
+#
+#   python verification/lfd_flutter.py              # resumable (GPU node: verification/lfd_flutter_gpu.sh)
+#   python -m wmles_wrap run cases/crm/case_l1_lfd.yaml       # static solution, then all modes and frequencies
+#   python -m wmles_wrap flutter cases/crm/case_l1_lfd.yaml   # q sweep with the saved GAFs, no flow solution
+grid:
+  file: L1.T.rev01.cgns
+  format: cgns
+flow:
+  mach: 0.85
+  reynolds: 5.0e+6
+  temperature: 310.93
+  ref_length: 275.8        # c_ref [in]
+  beta: 2.5                # initial angle of attack [deg] (x-z plane); the C_L driver adjusts it
+  lift_axis: z
+  ref_area: 3.9093         # S_ref/2 over c_ref^2 (half model)
+  moment_center: [4.80747, 0.0, 0.645214]
+sgs: {model: none}
+wall_model: {type: none}
+numerics:
+  flux: roe_muscl
+  limiter: van_albada
+  entropy_fix_linear: 0.05 # smooths |u_n| at 0 in the Roe flux: the residual must be differentiable for LFD
+solver: {mode: rans}
+rans:
+  turbulence: sa
+  max_iterations: 2000     # final convergence on the converged shape
+  cfl_max: 200.0
+  tolerance: 1.0e-08
+boundaries:
+  - {patches: [BCWallViscousHeatFlux], type: wall}
+  - {patches: [BCSymmetryPlane], type: slip}
+  - {patches: [BCFarfield], type: farfield}
+deform:
+  axis: {bdf: equivalent_beam.bdf, scale: 0.027}   # beam coordinates = 0.027 x grid coordinates
+  span_axis: y
+  up_axis: z
+  blocks: [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]   # wing walls (CGNS zones 2, 3); fuselage fixed
+  junction: 120.5          # [in, full scale] outboard of the wing-fuselage intersection (y 118.7..120.3)
+  ramp: 0.05               # displacement ramp width / semispan
+  semispan: 1156.75        # [in, full scale]: eta = y / semispan
+aeroelastic:
+  q_inf: 9.611             # NTF test dynamic pressure in the beam units (lbf/in^2): 1384 psf / 144
+  shear: bdf               # PBEAM shear flexibility, as NASTRAN on the deck as-is (verified)
+  cl_target: 0.5
+  initial_iterations: 800  # rigid start
+  inner_iterations: 200
+  coupling_iterations: 30
+  relaxation: aitken
+  omega: 0.5
+  tolerance: 1.0e-3
+  cl_tolerance: 1.0e-3
+modes:
+  - {type: beam, count: 5}   # 41.2, 127.8, 256.2, 340.5, 418.4 Hz: k = 0.086, 0.27, 0.53, 0.71, 0.87
+lfd:
+  reduced_frequencies: [0.0, 0.05, 0.1, 0.2, 0.35, 0.55, 0.75, 1.0]   # omega (c_ref / 2) / U_inf
+  restart: 200             # complex Krylov vectors per cycle: about 9.6 kB per cell
+  max_vectors: 2000
+  tolerance: 1.0e-5
+flutter:                   # beam units (in, lbf, s); wind-off damping unknown, taken as zero
+  # U_inf of the air at M 0.85 with q = 1384 psf and Re = 5e6 on the model chord 7.447 in (perfect gas,
+  # Sutherland): T = 281 K, T_0 = 322 K
+  velocity: 11247.0
+  q_max: 60.0              # lbf/in^2; the sweep keeps M, U and the static shape of q = 9.611
+run: {log_every: 10}
+output: {dir: out_lfd}
+parallel: {devices: [cpu], partitions: 1}

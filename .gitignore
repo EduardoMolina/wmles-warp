@@ -21,3 +21,9 @@ cases/crm/out*/
 cases/oat15a/*.cgns
 cases/oat15a/*.pdf
 cases/oat15a/out*/
+cases/bscw/*.cgns
+cases/bscw/*.p3d
+cases/bscw/out*/
+cases/naca64a010/*.cgns
+cases/naca64a010/*.p3d
+cases/naca64a010/out*/

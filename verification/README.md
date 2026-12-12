@@ -252,3 +252,36 @@ C_D is 0.4 % above the reference range (M = 0.2 here, incompressible references)
 | Motion modes: rigid displacement of the walls, lift and moment as generalized forces, beam modes = derivative of the deformed grid about the aeroelastic shape; forced-motion restart | `tests/test_modes.py` | round-off; bitwise |
 | CRM equivalent beam vs NASTRAN SOL 101/103 (deck as-is, `--shear bdf`) | `beam_nastran.py` | displacements 7.8e-8 (translations), 1.1e-7 (rotations); frequencies and MO 1.6e-7; Euler–Bernoulli differs by up to 1.19 % (mode 6, fore-aft bending) |
 | CRM L1 deformed by the beam (16 mm model tip bending) | — | positive volumes; IDW 160 s on the CPU |
+| LFD solver: against a dense complex solve; right-hand side second order in the grid and velocity steps; small-amplitude dual time stepping at the BDF2 symbol; k = 0 vs steady differences; 1 vs 8 partitions, state and grid restored; driver files and resume | `tests/test_lfd.py`, `tests/test_harmonic.py` | to solver tolerance; 2e-4 (time stepping); 1e-5 (k = 0); bitwise |
+| Generalized force of a beam mode = mode shape · beam load vector (structure units) | `tests/test_modes.py` | 0.7 %, 0.18 %, 0.05 % on three refinements (second order: face quadrature) |
+| p-k flutter: frequency coalescence in closed form; single mode with damping, divergence; plunge–pitch section with Theodorsen aerodynamics against det(−ω²M + K − qG) = 0 | `tests/test_flutter.py` | 1e-6; 1e-8; 3e-4 (12 frequencies interpolated) |
+
+### LFD on the NACA 0012 (`lfd_naca0012.py`)
+
+TMR family II grids, Re 6e6, SA, van Albada, `entropy_fix_linear` 0.05, pitch about c/4 (amplitudes per radian,
+C_M nose up). The steady states are converged to 1e-11. LFD and URANS use the same residual.
+
+**II.7 (3584 cells), M 0.8, α 1.25° (shock), k = ωc/2U = 0.2.** The LFD solution at the BDF2 symbol of the time
+step has the time error of the URANS run, so the two must agree for small amplitudes.
+
+| | C_L | C_M |
+|---|---|---|
+| k = 0: LFD | 8.59589 | −0.41458 |
+| k = 0: steady solutions at ±1e-4 rad | 8.59560 (3e-5) | −0.41472 (3e-4) |
+| LFD, s = iω | 5.61635 − 1.67620i | −0.57538 − 0.19350i |
+| LFD, BDF2 symbol, 32 steps per period | 5.58727 − 1.67390i | −0.57240 − 0.19386i |
+| URANS, amplitude 0.001 rad | 5.58815 − 1.67658i (5e-4) | −0.57253 − 0.19399i (3e-4) |
+| URANS, amplitude 0.01 rad | 5.54764 − 1.70440i (9e-3) | −0.56110 − 0.16278i (6e-2) |
+| URANS, amplitude 0.03 rad | 5.27988 − 1.82321i (6e-2) | −0.52164 − 0.07175i (2e-1) |
+
+In parentheses: relative difference from the LFD value (BDF2 symbol). At 0.001 rad it is at the level of the
+subiteration tolerance (1e-4 per step); above that it grows with the amplitude, about quadratically in C_L and
+more slowly in C_M (shock motion). An LFD solution takes 325 vectors and 11 s, six URANS periods 430 s (CPU).
+
+### CRM L1 (`lfd_flutter.py`)
+
+Smoke test only, not a result: 300 steady iterations on the jig shape (C_L 0.566 and still moving by ±0.004,
+residual drop 1.5e-5), first beam mode (41.2 Hz), k = 0.1, tolerance 1e-3: 43 vectors, 183 s on the CPU
+(0.64 M cells), GAF₁₁ = −1.456 − 0.724i. The signs are physical: bending up unloads the swept wing, and the motion is
+damped. The volume displacement of the mode (IDW) takes 165 s and the right-hand side 52 s. The production run is
+`bash verification/lfd_flutter_gpu.sh`.

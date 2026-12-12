@@ -1,0 +1,49 @@
+# NACA 64A010 (NASA Ames model) pitching about 0.248 c, AGARD R-702 data set 2, CT case 6 (dynamic index 55):
+# M = 0.796, k = omega c / (2 U) = 0.202, amplitude 1.01 deg, transonic with a moving weak shock, no separation.
+#
+#   python verification/ct6.py [--data CP_FILE]       # steady state, LFD, first-harmonic C_p, C_L, C_M
+#
+# Re_c = 12.56e6 and the mean angle -0.21 deg are the values commonly used for this case; the ERCOFTAC page
+# (UFR 2-03) rounds them to 1.3e7, 0 deg and k = 0.2002. Check them against the report. The tunnel temperature is
+# not published there; 300 K only enters Sutherland's law.
+#
+# The grid is not in the repository. Expected: structured multiblock in chords, x streamwise from the leading
+# edge, y up, one cell in span (z). Change `file`, `ref_area` (chord x span), the axes and the patch names if
+# yours differs.
+grid:
+  file: naca64a010.cgns
+  format: cgns
+flow:
+  mach: 0.796
+  reynolds: 12.56e+6
+  temperature: 300.0
+  alpha: -0.21
+  lift_axis: y
+  ref_area: 1.0
+  moment_center: [0.25, 0.0, 0.0]
+sgs: {model: none}
+wall_model: {type: none}
+numerics:
+  flux: roe_muscl
+  limiter: van_albada
+  entropy_fix_linear: 0.05 # the residual must be differentiable for LFD
+solver: {mode: rans}
+rans:
+  turbulence: sa
+  linear_solver: fgmres
+  krylov_restart: 40
+  max_iterations: 3000
+  tolerance: 1.0e-09
+boundaries:
+  - {patches: [Wall], type: wall}
+  - {patches: [Symmetry], type: slip}
+  - {patches: [Farfield], type: farfield}
+modes:
+  - {type: plunge}         # direction y: its generalized force is the lift
+  - {type: pitch, center: [0.248, 0.0, 0.0]}
+lfd:
+  reduced_frequencies: [0.0, 0.202]
+  modes: [pitch]
+run: {log_every: 20}
+output: {dir: out_ct6}
+parallel: {devices: auto, partitions: auto}

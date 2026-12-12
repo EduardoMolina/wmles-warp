@@ -1,0 +1,62 @@
+# Benchmark Supercritical Wing (BSCW), AePW-2 Case 2: flutter at M = 0.74, alpha = 0, Re_c = 4.45e6 in R-12.
+# Rigid rectangular wing (16 x 32 in, SC(2)-0414) on a plunge and a pitch spring at mid-chord, where the center of
+# gravity also is (no static coupling). Experiment: q = 168.8 psf (1.1722 psi). FUN3D/SFE LFD: 152.95 psf
+# (NTRS 20200002901, GAFs about the static shape at 168.8 psf). Conditions and structure: Heeg, Chwalowski &
+# Schuster 2015 (AePW-2 plans), tables 2-4.
+#
+#   python verification/lfd_flutter.py --case cases/bscw/case_lfd.yaml --out runs/bscw      # resumable
+#
+# The grid is not in the repository. Expected: structured multiblock, inches, x streamwise from the leading
+# edge, y along the span from the symmetry plane (wall at the root: splitter plate), z up. Change `file`,
+# `ref_length` (the chord in grid units), the axes and the patch names below if yours differs.
+#
+# Static deflection: the steady pitching moment about mid-chord twists the wing on its spring; the script prints
+# the static pitch and plunge at the flutter point. For the paper's procedure add the pitch to flow.beta and
+# repeat with another --out.
+grid:
+  file: bscw.cgns
+  format: cgns
+flow:
+  mach: 0.74
+  reynolds: 4.45e+6
+  temperature: 304.96      # 89.25 F
+  ref_length: 16.0         # chord [in]
+  beta: 0.0                # angle of attack [deg] in the x-z plane
+  lift_axis: z
+  ref_area: 2.0            # 512 in^2 over c^2
+  moment_center: [0.3, 0.0, 0.0]
+gas:
+  gamma: 1.136             # R-12
+  prandtl: 0.755
+  sutherland_s: 251.2      # 452.13 R
+sgs: {model: none}
+wall_model: {type: none}
+numerics:
+  flux: roe_muscl
+  limiter: van_albada
+  entropy_fix_linear: 0.05 # the residual must be differentiable for LFD
+solver: {mode: rans}
+rans:
+  turbulence: sa
+  max_iterations: 5000
+  cfl_max: 200.0
+  tolerance: 1.0e-08
+boundaries:
+  - {patches: [Wall], type: wall}
+  - {patches: [Symmetry], type: slip}
+  - {patches: [Farfield], type: farfield}
+modes:                     # units: in, lbf, s (mass in slinch)
+  - {type: plunge, frequency: 20.92, mass: 0.502}                           # 2637 lbf/ft, 6.0237 slug
+  - {type: pitch, center: [0.5, 0.0, 0.0], frequency: 32.67, mass: 33.324}  # 2964 lbf ft/rad, 2.777 slug ft^2
+lfd:
+  # omega (c / 2) / U_inf; wind-off modes at 0.037 and 0.058
+  reduced_frequencies: [0.0, 0.01, 0.02, 0.03, 0.035, 0.04, 0.045, 0.05, 0.055, 0.06, 0.07, 0.08]
+  restart: 200
+  max_vectors: 2000
+flutter:
+  velocity: 4508.4         # 375.7 ft/s
+  q_max: 1.4               # psi (201.6 psf)
+  length: 16.0             # [in] per nondimensional length
+run: {log_every: 10}
+output: {dir: out_lfd}
+parallel: {devices: auto, partitions: auto}

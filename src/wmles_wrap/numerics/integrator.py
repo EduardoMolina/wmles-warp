@@ -151,10 +151,13 @@ class Integrator:
         # n - 1 yet, the next step is BDF1)
         self.bdf = (0.0, 0.0)
         self.dt_prev: float | None = None
+        # grid motion (grid/motion.py): sub id -> SubMotion, or None on a static grid
+        self.motion: dict | None = None
         self.force = np.zeros(3)
         if cfg.forcing.type == "body_force":
             self.force = np.asarray(cfg.forcing.value, dtype=np.float64)
         self._dummy_wm = {}
+        self._dummy_mg = {}
         self.data: dict[int, _SubData] = {sb.id: self._alloc(sb) for sb in solver.subs}
         self.dtmin = {d: wp.zeros(1, dtype=self.prec.scalar, device=d) for d in solver.devices}
         # constant mass flux control
@@ -328,7 +331,7 @@ class Integrator:
                     dim=b.dims,
                     inputs=[d.W, S[b.axis], b.axis, b.side, ng, d.sub.nc[b.axis], b.code,
                             self.prec.scalar(b.t_wall), self.prec.vec3(*b.u_wall), self.prec.scalar(b.p_exit),
-                            self.params],
+                            *self.face_motion(sid, b.axis, b.side), self.params],
                     device=d.sub.device,
                 )
             for dr in d.dirichlet:
@@ -350,6 +353,7 @@ class Integrator:
         if turb is not None:
             turb.fill_ghosts(t)
         force = self.prec.vec3(*self.force)
+        moving = int(self.motion is not None)
         for sid, d in self.data.items():
             self._alloc_rhs(d)
             m = self.s.metrics[sid]
@@ -374,7 +378,7 @@ class Integrator:
                     dim=Fa.shape,
                     inputs=[d.W, d.GU, d.GT, d.th, d.mut, S[ax], m.xc, ax, ng, Fa.shape[ax],
                             d.nodiss[ax][0], d.nodiss[ax][1], int((ax, 0) in d.wm), int((ax, 1) in d.wm),
-                            lo.tw, lo.q, hi.tw, hi.q, self.params],
+                            lo.tw, lo.q, hi.tw, hi.q, moving, self.swept(sid, ax), self.params],
                     outputs=[Fa],
                     device=dev,
                 )
@@ -386,8 +390,28 @@ class Integrator:
             wp.launch(K["residual"], dim=d.sub.nc,
                       inputs=[d.F[0], d.F[1], d.F[2], d.W, m.vol, d.src, has_src, force, ng, self.s.U[sid], d.U0,
                               d.U0 if d.U1 is None else d.U1, int(self.bdf[0] > 0.0),
-                              self.prec.scalar(self.bdf[0]), self.prec.scalar(self.bdf[1])], outputs=[d.R],
+                              self.prec.scalar(self.bdf[0]), self.prec.scalar(self.bdf[1]), moving,
+                              *((self.motion[sid].dv1, self.motion[sid].dv0) if moving
+                                else (self._dummy_motion(dev)[0],) * 2)], outputs=[d.R],
                       device=dev)
+
+    # ---- grid motion -----------------------------------------------------------------------
+    def _dummy_motion(self, dev):
+        """Placeholder kernel arguments of a static grid: (float64 3D array, vec3d 2D array)."""
+        if dev not in self._dummy_mg:
+            self._dummy_mg[dev] = (wp.zeros((1, 1, 1), dtype=wp.float64, device=dev),
+                                   wp.zeros((1, 1), dtype=wp.vec3d, device=dev))
+        return self._dummy_mg[dev]
+
+    def swept(self, sid: int, ax: int) -> wp.array:
+        """v_g.S of the faces normal to ``ax`` (a placeholder on a static grid)."""
+        return self.motion[sid].vgs[ax] if self.motion is not None else self._dummy_motion(self.data[sid].sub.device)[0]
+
+    def face_motion(self, sid: int, ax: int, side: int) -> tuple[int, wp.array]:
+        """(moving flag, boundary-face velocities) kernel arguments of a boundary face."""
+        if self.motion is None:
+            return 0, self._dummy_motion(self.data[sid].sub.device)[1]
+        return 1, self.motion[sid].wall[(ax, side)]
 
     def _dummy(self, dev):
         if dev not in self._dummy_wm:

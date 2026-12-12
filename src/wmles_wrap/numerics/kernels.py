@@ -236,8 +236,9 @@ def make_kernels(prec: Precision):
         return out
 
     @wp.func
-    def roe_dissipation(WL: vec5, WR: vec5, S: vec3, p: Params) -> vec5:
-        """|A_n| (U_R - U_L) |S| with Roe averages (Toro, ch. 11)."""
+    def roe_dissipation(WL: vec5, WR: vec5, S: vec3, vg: scalar, p: Params) -> vec5:
+        """|A_n - vg| (U_R - U_L) |S| with Roe averages (Toro, ch. 11); vg: normal velocity of the face
+        (moving grids, else 0)."""
         area = wp.length(S)
         n = S / area
         g1 = p.gamma - one
@@ -259,11 +260,11 @@ def make_kernels(prec: Precision):
         du = uR - uL
         dun = wp.dot(du, n)
         delta = p.entropy_fix * at
-        l1 = harten(unt - at, delta)
-        l2 = wp.abs(unt)
+        l1 = harten(unt - at - vg, delta)
+        l2 = wp.abs(unt - vg)
         if p.flux_type == 1 and p.fix_linear > zero:
-            l2 = harten(unt, p.fix_linear * at)
-        l5 = harten(unt + at, delta)
+            l2 = harten(unt - vg, p.fix_linear * at)
+        l5 = harten(unt + at - vg, delta)
         a1 = (dp - rt * at * dun) / (two * at2)
         a5 = (dp + rt * at * dun) / (two * at2)
         a2 = drho - dp / at2
@@ -300,6 +301,8 @@ def make_kernels(prec: Precision):
         t_wall: scalar,
         u_wall: vec3,
         p_exit: scalar,
+        moving: int,
+        vgrid: wp.array2d(dtype=wp.vec3d),
         p: Params,
     ):
         t1, t2 = wp.tid()
@@ -315,6 +318,13 @@ def make_kernels(prec: Precision):
             nrm = -nrm  # outward
         ci = cell(axis, first, t1, t2)
         W1 = W[ci[0], ci[1], ci[2]]
+        vf = vec3()  # velocity of the boundary face (moving grids)
+        uw = u_wall
+        if moving == 1:
+            vd = vgrid[t1, t2]
+            vf = vec3(scalar(vd[0]), scalar(vd[1]), scalar(vd[2]))
+            uw = u_wall + vf
+        vfn = wp.dot(vf, nrm)
 
         # boundary state for characteristic-type conditions (same for all ghost layers)
         Wb = W1
@@ -327,17 +337,17 @@ def make_kernels(prec: Precision):
             un_i = wp.dot(u_i, nrm)
             un_o = wp.dot(u_o, nrm)
             r_out = un_o + two * a_o / g1
-            if un_i + a_i > zero:
+            if un_i + a_i - vfn > zero:
                 r_out = un_i + two * a_i / g1
             r_in = un_i - two * a_i / g1
-            if un_i - a_i < zero:
+            if un_i - a_i - vfn < zero:
                 r_in = un_o - two * a_o / g1
             un_b = half * (r_out + r_in)
             a_b = scalar(0.25) * g1 * (r_out - r_in)
             ref = W1
             u_ref = u_i
             un_ref = un_i
-            if un_b < zero:  # inflow: entropy and tangential velocity from free stream
+            if un_b - vfn < zero:  # inflow: entropy and tangential velocity from free stream
                 ref = p.w_inf
                 u_ref = u_o
                 un_ref = un_o
@@ -347,7 +357,7 @@ def make_kernels(prec: Precision):
                 # implicit solver: blend inflow/outflow smoothly in u_n (the switch at u_n = 0, e.g. on a
                 # far field parallel to the flow, makes the residual non-smooth and stalls the
                 # implicit iteration)
-                wgt = half * (one + wp.tanh(un_b / (smooth_bc * a_b)))
+                wgt = half * (one + wp.tanh((un_b - vfn) / (smooth_bc * a_b)))
                 s = wgt * (W1[4] / wp.pow(W1[0], p.gamma)) + (one - wgt) * (p.w_inf[4] / wp.pow(p.w_inf[0], p.gamma))
                 ut_ref = wgt * (u_i - un_i * nrm) + (one - wgt) * (u_o - un_o * nrm)
             rho_b = wp.pow(a_b * a_b / (p.gamma * s), one / g1)
@@ -357,7 +367,7 @@ def make_kernels(prec: Precision):
         elif bctype == 5:  # subsonic inflow: rho, u from free stream, p extrapolated
             Wb = vec5(p.w_inf[0], p.w_inf[1], p.w_inf[2], p.w_inf[3], W1[4])
             a_o = wp.sqrt(p.gamma * p.w_inf[4] / p.w_inf[0])
-            if wp.abs(wp.dot(velocity(p.w_inf), nrm)) > a_o:
+            if wp.abs(wp.dot(velocity(p.w_inf), nrm) - vfn) > a_o:
                 Wb = p.w_inf
         elif bctype == 8:
             # subsonic inflow, total conditions (Carlson, NASA/TM-2011-217181): p0 = p_exit,
@@ -379,7 +389,7 @@ def make_kernels(prec: Precision):
             Wb = vec5(p_b / (p.R * T_b), q * u_wall[0], q * u_wall[1], q * u_wall[2], p_b)
         elif bctype == 6:  # outflow: p imposed unless supersonic
             a_i = wp.sqrt(p.gamma * W1[4] / W1[0])
-            if wp.dot(velocity(W1), nrm) < a_i:
+            if wp.dot(velocity(W1), nrm) - vfn < a_i:
                 Wb = vec5(W1[0], W1[1], W1[2], W1[3], p_exit)
 
         for m in range(1, ng + 1):
@@ -396,14 +406,14 @@ def make_kernels(prec: Precision):
             Wi = W[ii[0], ii[1], ii[2]]
             Wg = Wb
             if bctype == 0 or bctype == 1:
-                ug = two * u_wall - velocity(Wi)
+                ug = two * uw - velocity(Wi)
                 Tg = temperature(Wi, p)
                 if bctype == 1:
                     Tg = wp.max(two * t_wall - Tg, tenth * t_wall)
                 Wg = vec5(Wi[4] / (p.R * Tg), ug[0], ug[1], ug[2], Wi[4])
             elif bctype == 2:
                 ui = velocity(Wi)
-                ug = ui - two * wp.dot(ui, nrm) * nrm
+                ug = ui - two * wp.dot(ui - vf, nrm) * nrm
                 Wg = vec5(Wi[0], ug[0], ug[1], ug[2], Wi[4])
             if bctype != 7:
                 W[gi[0], gi[1], gi[2]] = Wg
@@ -544,6 +554,8 @@ def make_kernels(prec: Precision):
         q_lo: wp.array2d(dtype=scalar),
         tw_hi: wp.array2d(dtype=vec3),
         q_hi: wp.array2d(dtype=scalar),
+        moving: int,
+        vgs: wp.array3d(dtype=wp.float64),
         p: Params,
         F: wp.array3d(dtype=vec5),
     ):
@@ -568,6 +580,9 @@ def make_kernels(prec: Precision):
         Sf = S[iR, jR, kR]
         wall_face = (fa == 0 and nodiss_lo == 1) or (fa == nfaces - 1 and nodiss_hi == 1)
         flux = vec5()
+        vg = zero  # v_g.S: volume swept by the face per unit time (moving grids, roe_muscl only)
+        if moving == 1:
+            vg = scalar(vgs[a, b, c])
         if p.flux_type == 1:
             # Roe-MUSCL: van Albada primitive reconstruction from two cells per side. Wall/slip
             # faces carry the impermeable-wall flux (0, p_w S, 0) with p_w from the first cell
@@ -578,10 +593,10 @@ def make_kernels(prec: Precision):
             if wall_face:
                 pw = scalar(0.0)
                 if fa == 0 and nodiss_lo == 1:
-                    pw = wall_pressure(WR, -wp.dot(velocity(WR), Sf) / wp.length(Sf), p)
+                    pw = wall_pressure(WR, -(wp.dot(velocity(WR), Sf) - vg) / wp.length(Sf), p)
                 else:
-                    pw = wall_pressure(WL, wp.dot(velocity(WL), Sf) / wp.length(Sf), p)
-                flux = vec5(zero, pw * Sf[0], pw * Sf[1], pw * Sf[2], zero)
+                    pw = wall_pressure(WL, (wp.dot(velocity(WL), Sf) - vg) / wp.length(Sf), p)
+                flux = vec5(zero, pw * Sf[0], pw * Sf[1], pw * Sf[2], pw * vg)
             else:
                 WLL = W[2 * iL - iR, 2 * jL - jR, 2 * kL - kR]
                 WRR = W[2 * iR - iL, 2 * jR - jL, 2 * kR - kL]
@@ -590,7 +605,9 @@ def make_kernels(prec: Precision):
                 if QL[0] <= zero or QL[4] <= zero or QR[0] <= zero or QR[4] <= zero:
                     QL = WL
                     QR = WR
-                flux = half * (euler_flux(QL, Sf, p) + euler_flux(QR, Sf, p)) - half * roe_dissipation(QL, QR, Sf, p)
+                flux = half * (euler_flux(QL, Sf, p) + euler_flux(QR, Sf, p)) - half * roe_dissipation(QL, QR, Sf, vg / wp.length(Sf), p)
+                if moving == 1:
+                    flux = flux - (half * vg) * (prim_to_cons(QL, p) + prim_to_cons(QR, p))
         else:
             flux = keep_pe_flux(WL, WR, Sf, p)
 
@@ -606,7 +623,7 @@ def make_kernels(prec: Precision):
                 phi = zero
             if phi > zero:
                 if p.diss_type == 2:
-                    flux = flux - (half * phi) * roe_dissipation(WL, WR, Sf, p)
+                    flux = flux - (half * phi) * roe_dissipation(WL, WR, Sf, zero, p)
                 else:
                     flux = flux - (half * phi) * rusanov_dissipation(WL, WR, Sf, p)
 
@@ -868,11 +885,17 @@ def make_kernels(prec: Precision):
         has_dt: int,
         ct0: scalar,
         ct1: scalar,
+        moving: int,
+        dv1: wp.array3d(dtype=wp.float64),
+        dv0: wp.array3d(dtype=wp.float64),
         R: wp.array3d(dtype=vec5),
     ):
         """R = V dU/dt of the spatial terms. With has_dt (dual time, solver.mode urans) minus the
         physical time derivative V [ct0 (U - Un) - ct1 (Un - Um)], Un and Um the last two time levels
-        (increments: no cancellation of large numbers in the BDF2 combination)."""
+        (increments: no cancellation of large numbers in the BDF2 combination). On a moving grid
+        (dv1 = V - Vn, dv0 = Vn - Vm) the derivative of V U, ct0 (V U - Vn Un) - ct1 (Vn Un - Vm Um)
+        = V [..] + dv1 [ct0 Un + ct1 (Un - Um)] - ct1 dv0 Um: the volume changes enter only in products
+        with the states, so a grid at rest gives the static result bitwise."""
         a, b, c = wp.tid()
         res = -(Fi[a + 1, b, c] - Fi[a, b, c] + Fj[a, b + 1, c] - Fj[a, b, c] + Fk[a, b, c + 1] - Fk[a, b, c])
         V = vol[a + ng, b + ng, c + ng]
@@ -883,7 +906,10 @@ def make_kernels(prec: Precision):
         res = res + vec5(zero, rv * force[0], rv * force[1], rv * force[2], rv * wp.dot(velocity(Wc), force))
         if has_dt == 1:
             un = Un[a + ng, b + ng, c + ng]
-            res = res - V * (ct0 * (U[a + ng, b + ng, c + ng] - un) - ct1 * (un - Um[a + ng, b + ng, c + ng]))
+            um = Um[a + ng, b + ng, c + ng]
+            res = res - V * (ct0 * (U[a + ng, b + ng, c + ng] - un) - ct1 * (un - um))
+            if moving == 1:
+                res = res - scalar(dv1[a, b, c]) * (ct0 * un + ct1 * (un - um)) + (ct1 * scalar(dv0[a, b, c])) * um
         R[a, b, c] = res
 
     @wp.kernel(module="unique")

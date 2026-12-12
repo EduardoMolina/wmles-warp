@@ -247,5 +247,8 @@ C_D is 0.4 % above the reference range (M = 0.2 here, incompressible references)
 | Transfer: rigid motions reproduced, force and moment conserved, ⟨Hq, F⟩ = ⟨q, HᵀF⟩, cubic bending exact, prescribed twist/bending on a rectangular wing | `tests/test_transfer.py` | to round-off |
 | IDW: translation exact, interfaces stay matched (bitwise), slip nodes stay on the plane; `update_grid` = fresh Solver (residual, coarse metrics, multigrid iteration bitwise); `set_incidence` = fresh Solver | `tests/test_deform.py` | bitwise |
 | Coupling loop (mocked flow): C_L driver and beam fixed point, restart | `tests/test_aeroelastic.py` | converged to 1e-6 |
+| Moving grids: swept volumes = change of the cell volumes; uniform flow on a randomly moving two-block grid (BDF1, BDF2, variable step); Galilean invariance of the mean-flow and SA residuals and of the forces on a translating grid (M 0.6 and 1.2, wall, slip, far field) | `tests/test_motion.py` | to round-off (rms R/V < 2e-12) |
+| Vortex on a deforming grid, BDF2 (self-convergence); SA plate with a moving wall: 1 vs 4 partitions and restart; grid at rest vs static run | `tests/test_motion.py` | second order; bitwise |
+| Motion modes: rigid displacement of the walls, lift and moment as generalized forces, beam modes = derivative of the deformed grid about the aeroelastic shape; forced-motion restart | `tests/test_modes.py` | round-off; bitwise |
 | CRM equivalent beam vs NASTRAN SOL 101/103 (deck as-is, `--shear bdf`) | `beam_nastran.py` | displacements 7.8e-8 (translations), 1.1e-7 (rotations); frequencies and MO 1.6e-7; Euler–Bernoulli differs by up to 1.19 % (mode 6, fore-aft bending) |
 | CRM L1 deformed by the beam (16 mm model tip bending) | — | positive volumes; IDW 160 s on the CPU |

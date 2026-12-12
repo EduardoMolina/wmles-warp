@@ -140,6 +140,9 @@ def wall_data(solver, order: int = 2, direction=None) -> dict[tuple[int, int], W
         W1, W2 = Ws[0], Ws[-1]
         bc = bcs[(b, f)]
         uw = np.asarray(bc.params.get("u_wall", (0.0, 0.0, 0.0)), dtype=np.float64)
+        vg = solver.wall_velocity(b, f)
+        if vg is not None:  # moving grid: shear from the velocity relative to the wall
+            uw = uw + vg
         du1 = np.stack([W1["u"], W1["v"], W1["w"]], -1) - uw
         du2 = np.stack([W2["u"], W2["v"], W2["w"]], -1) - uw
         def ddn(f1, f2):

@@ -35,7 +35,10 @@ Corrections (rans.turbulence sa-rc, sa-qcr2000, sa-rc-qcr2000; NASA TMR SA page)
 
 With dual time stepping (solver.mode: urans) the residual contains the physical time derivative
 -V [c0 (nut - nut_n) - c1 (nut_n - nut_{n-1})] and the operator c0 V, as in the mean flow; DS_ij/Dt of
-SA-RC keeps its steady form (the time derivative of S_ij is dropped).
+SA-RC keeps its steady form (the time derivative of S_ij is dropped). On a moving grid
+(grid/motion.py) the upwind convection uses the velocity relative to the faces, u_f.S - v_g.S; the
+equation is in advective form, so V in the time derivative is the new volume and no volume change
+enters.
 
 Implicit step (after the mean-flow update, same pseudo-time step and line structure): scalar
 backward Euler, (V/dtau + dRes/dnut) dnut = R_nut, with upwind convection, frozen-coefficient
@@ -227,10 +230,11 @@ def sa_kernels(mp: MixedPrecision):
         return wp.vector(src, wp.max(-dsrc, zero))
 
     @wp.func
-    def face_coefs(Wi: rv5, Wj: rv5, nti: rs, ntj: rs, xi: rv3, xj: rv3, S: rv3, p: Params):
-        """(min(u_f.S, 0), diffusion coefficient [..] (S.d)/(d.d) / sigma) for face i -> j."""
+    def face_coefs(Wi: rv5, Wj: rv5, nti: rs, ntj: rs, xi: rv3, xj: rv3, S: rv3, vg: rs, p: Params):
+        """(min(u_f.S - vg, 0), diffusion coefficient [..] (S.d)/(d.d) / sigma) for face i -> j; vg:
+        volume swept by the face per unit time (moving grids, else 0)."""
         uf = half * rv3(Wi[1] + Wj[1], Wi[2] + Wj[2], Wi[3] + Wj[3])
-        vn = wp.min(wp.dot(uf, S), zero)
+        vn = wp.min(wp.dot(uf, S) - vg, zero)
         dd = xj - xi
         w = wp.dot(S, dd) / wp.dot(dd, dd)
         nui = nu_lam(Wi, p)
@@ -299,7 +303,7 @@ def sa_kernels(mp: MixedPrecision):
     # ---- ghosts, eddy viscosity, residual -----------------------------------------------------
     @wp.kernel(module="unique")
     def k_ghost(nut: wp.array3d(dtype=rs), W: wp.array3d(dtype=rv5), S: wp.array3d(dtype=rv3), axis: int, side: int,
-                ng: int, nc: int, code: int, nut_inf: rs, p: Params):
+                ng: int, nc: int, code: int, nut_inf: rs, moving: int, vgrid: wp.array2d(dtype=wp.vec3d), p: Params):
         t1, t2 = wp.tid()
         fp = ng
         first = ng
@@ -315,7 +319,11 @@ def sa_kernels(mp: MixedPrecision):
         n1 = nut[ci[0], ci[1], ci[2]]
         # far field/inflow: nut_inf where the flow enters, extrapolation where it leaves, blended
         # smoothly in u_n (as the mean-flow far field) so the residual stays smooth at u_n = 0
-        un = wp.dot(rv3(W1[1], W1[2], W1[3]), Sf / wp.length(Sf))
+        u1 = rv3(W1[1], W1[2], W1[3])
+        if moving == 1:  # relative to the boundary face
+            vd = vgrid[t1, t2]
+            u1 = u1 - rv3(rs(vd[0]), rs(vd[1]), rs(vd[2]))
+        un = wp.dot(u1, Sf / wp.length(Sf))
         wgt = half * (one + wp.tanh(un / (smooth_bc * wp.sqrt(p.gamma * W1[4] / W1[0]))))
         for m in range(1, ng + 1):
             g = ng - m
@@ -403,6 +411,10 @@ def sa_kernels(mp: MixedPrecision):
         has_dt: int,
         ct0: rs,
         ct1: rs,
+        moving: int,
+        Vi: wp.array3d(dtype=wp.float64),
+        Vj: wp.array3d(dtype=wp.float64),
+        Vk: wp.array3d(dtype=wp.float64),
         Rn: wp.array3d(dtype=rs),
     ):
         a0, b0, c0 = wp.tid()
@@ -420,7 +432,17 @@ def sa_kernels(mp: MixedPrecision):
                     nb[a] = nb[a] + 1
                 S = face_S(Si, Sj, Sk, idx, a, side)
                 ntj = nut[nb[0], nb[1], nb[2]]
-                c = face_coefs(Wi, W[nb[0], nb[1], nb[2]], nti, ntj, xi, xc[nb[0], nb[1], nb[2]], S, p)
+                vg = zero  # outward swept-volume rate of the face (moving grids)
+                if moving == 1:
+                    if a == 0:
+                        vg = rs(Vi[a0 + side, b0, c0])
+                    elif a == 1:
+                        vg = rs(Vj[a0, b0 + side, c0])
+                    else:
+                        vg = rs(Vk[a0, b0, c0 + side])
+                    if side == 0:
+                        vg = -vg
+                c = face_coefs(Wi, W[nb[0], nb[1], nb[2]], nti, ntj, xi, xc[nb[0], nb[1], nb[2]], S, vg, p)
                 acc = acc + (c[1] - c[0]) * (ntj - nti)
         V = vol[idx[0], idx[1], idx[2]]
         fr = rs(1.0)
@@ -659,7 +681,8 @@ class SAModel:
             for b in d.bcs:
                 wp.launch(self.k_ghost, dim=b.dims,
                           inputs=[self.nut[sid], d.W, S[b.axis], b.axis, b.side, ng, d.sub.nc[b.axis], b.code,
-                                  rs(self.nut_inf), s.integrator.params], device=d.sub.device)
+                                  rs(self.nut_inf), *s.integrator.face_motion(sid, b.axis, b.side),
+                                  s.integrator.params], device=d.sub.device)
             if self.exact_fn is not None:
                 from ..parallel.halo import _kernels as halo_kernels
 
@@ -690,7 +713,9 @@ class SAModel:
             wp.launch(self.k_residual, dim=d.sub.nc,
                       inputs=[d.W, d.GU, self.nut[sid], dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid],
                               int(self.rc), ng, s.integrator.params, nut_n, self.nut_m.get(sid, nut_n), int(c0 > 0.0),
-                              rs(c0), rs(c1)], outputs=[self.R[sid]], device=d.sub.device)
+                              rs(c0), rs(c1), int(s.integrator.motion is not None),
+                              *(s.integrator.swept(sid, ax) for ax in range(3))],
+                      outputs=[self.R[sid]], device=d.sub.device)
             if self.source_fn is not None:
                 if sid not in self._src or self._src[sid][0] != t:
                     xc = d.xc_interior.reshape(-1, 3)

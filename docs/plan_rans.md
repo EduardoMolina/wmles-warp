@@ -27,7 +27,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | started (branch `rans-r4`): force/moment stopping criterion; SA-RC and SA-QCR2000, validated on TMR NACA 0012 (SA-RC) and 3DSSD (SA-QCR2000) |
 | R6 | Dual-time stepping (URANS) | in progress (branch `rans-r6`): `solver.mode: urans`, BDF2, verified on the isentropic vortex, an unsteady SA MMS, cylinder shedding at Re = 100 and the steady TMR cases; OAT15A buffet set up, URANS runs to be done on the GPU node |
 | R7 | DDES / IDDES | not started |
-| R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1), the coupling loop with a C_L driver and the NASTRAN SOL 101/103 verification done; the CRM Case 2a run next |
+| R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1), the coupling loop with a C_L driver and the NASTRAN SOL 101/103 verification done; `rans-r6` merged; moving-grid URANS and motion modes done, linearized frequency domain (LFD) with p-k flutter in progress; the CRM Case 2a run open |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
 | R10 | Chimera (overset) grids for wing/fuselage/tail configurations | not started |
 
@@ -1008,6 +1008,27 @@ against NASTRAN SOL 101/103.
     which should give about 19 mm tip bending and −1° tip twist (beam with quarter-chord loads).
   - Case 2a on L1, then the C_L sweeps on the GPU node, against the NTF/ETW bending and twist and
     the SU2–NASTRAN curves.
+
+**Moving grids, motion modes and the linearized frequency domain (LFD)**
+
+Goal: generalized aerodynamic forces (GAFs) of structural modes about a converged (static aeroelastic)
+state for a p-k flutter analysis, as FUN3D's LFD (training session 11, 2023; NTRS 20200002901).
+
+- M0, done: `rans-r6` (dual time stepping) merged.
+- M1, done: moving grids ([grid/motion.py](../src/wmles_wrap/grid/motion.py)), `roe_muscl` in FP64 only.
+  - ALE form on cells that follow the nodes: d(VQ)/dt = −Σ(F·S − v_g·S Q). v_g·S is the BDF
+    combination c0 ΔVⁿ⁺¹ − c1 ΔVⁿ of the exact swept volumes of the bilinear faces (Simpson in time),
+    and the cell volume changes are sums of the same numbers, so a uniform flow stays uniform to
+    round-off on any moving grid, for BDF1 and BDF2 with variable steps.
+  - Wall flux (0, p_w S, p_w v_g·S), wall and slip ghosts and the far-field switches from the velocity
+    relative to the face; SA convection with u·S − v_g·S (advective form: no volume-change term).
+  - The implicit operator ignores v_g; the JFNK product sees it.
+  - SA-RC is rejected (no unsteady term in its DS/Dt).
+- M2, done: `modes:` (plunge, pitch, beam modes; [structure/modes.py](../src/wmles_wrap/structure/modes.py))
+  and the forced harmonic motion `motion:` (URANS), with the generalized forces of every step in
+  `motion.dat`.
+- M3 to M7, to do: LFD solver, driver and GAFs, p-k flutter, CRM L1 beam modes, then NACA 64A010
+  (AGARD CT6) and BSCW (grids and the CT6 data to be supplied).
 
 **Step 2: general surface → volume operator for R9**
 - The same IDW, as a Warp function of the surface displacement.

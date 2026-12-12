@@ -1141,6 +1141,8 @@ class ImplicitSolver:
         if self.turb is not None:
             self.turb.shift_time_levels()
         I.bdf = bdf_coefficients(c.scheme, dt, I.dt_prev)
+        if self.s.motion is not None:
+            self.s.motion.advance(t + dt, *I.bdf)
         self.time = t + dt
         self.res0 = self.res0_turb = None
         self.history = []  # of this step only

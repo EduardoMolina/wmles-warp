@@ -390,6 +390,41 @@ class AeroelasticCfg:
     tolerance: float = 1.0e-4  # max |u_new - u| / max |u_new| (translations)
 
 
+@dataclass
+class ModeCfg:
+    """A motion mode of the walls (structure/modes.py): plunge, pitch, or the first ``count`` modes of
+    the beam in deform.axis.bdf (named beam1, beam2, ...)."""
+
+    type: str  # plunge | pitch | beam
+    name: str | None = None  # default: the type
+    direction: list[float] | None = None  # plunge: default flow.lift_axis
+    # pitch: rotation axis (default: nose up for x downstream) and a point on it, nondimensional
+    # (default flow.moment_center)
+    axis: list[float] | None = None
+    center: list[float] | None = None
+    count: int = 1  # beam
+    blocks: list[int] | None = None  # plunge, pitch: walls of these blocks move (default: all walls)
+    # plunge, pitch, for the flutter analysis: natural frequency [rad/s] and generalized mass
+    # [structure units: mass for plunge, mass length^2 for pitch]
+    frequency: float | None = None
+    mass: float | None = None
+
+    @property
+    def label(self) -> str:
+        return self.name or self.type
+
+
+@dataclass
+class MotionCfg:
+    """Forced harmonic motion (solver.mode: urans): q(t) = amplitude sin(omega t) of one mode."""
+
+    mode: str  # name of a mode in ``modes``
+    amplitude: float  # generalized coordinate: plunge in reference lengths, pitch in radians
+    reduced_frequency: float  # omega k_length / U_inf
+    k_length: float = 0.5  # nondimensional (0.5: semichord, with ref_length = chord)
+    ramp: float = 0.0  # C1 amplitude ramp over this many periods
+
+
 # force monitor columns (Solver.force_coefficients, forces.dat)
 FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
 VOLUME_FIELDS = ("rho", "u", "v", "w", "p", "T", "mach", "wall_distance", "nut", "mut")
@@ -437,6 +472,8 @@ class CaseConfig:
     rans: RansCfg = field(default_factory=RansCfg)
     deform: DeformCfg | None = None
     aeroelastic: AeroelasticCfg | None = None
+    modes: list[ModeCfg] = field(default_factory=list)
+    motion: MotionCfg | None = None
     case_dir: Path = field(default_factory=Path.cwd)
 
     @property
@@ -675,6 +712,46 @@ def _validate(cfg: CaseConfig) -> None:
     if cfg.run.restart_keep < 0:
         raise ConfigError("run.restart_keep must be >= 0")
     _validate_deform(cfg, choice)
+    _validate_modes(cfg, choice)
+
+
+def _validate_modes(cfg: CaseConfig, choice) -> None:
+    labels = [m.label for m in cfg.modes]
+    if len(set(labels)) != len(labels):
+        raise ConfigError(f"modes: duplicate names {labels}; give them a name")
+    for i, m in enumerate(cfg.modes):
+        choice(m.type, ("plunge", "pitch", "beam"), f"modes[{i}].type")
+        for key in ("direction", "axis", "center"):
+            v = getattr(m, key)
+            if v is not None and (len(v) != 3 or (key != "center" and not any(v))):
+                raise ConfigError(f"modes[{i}].{key} needs 3 components (a nonzero vector)")
+        if m.count < 1 or (m.type != "beam" and m.count != 1):
+            raise ConfigError(f"modes[{i}].count must be >= 1 (beam modes only)")
+        if m.type == "beam" and (cfg.deform is None or cfg.deform.axis.bdf is None):
+            raise ConfigError(f"modes[{i}]: type beam needs deform.axis.bdf (the structural model)")
+        if m.type == "beam" and (m.blocks is not None or m.frequency is not None or m.mass is not None):
+            raise ConfigError(f"modes[{i}]: blocks, frequency and mass of beam modes come from deform and the beam")
+        if (m.frequency is not None and m.frequency < 0) or (m.mass is not None and m.mass <= 0):
+            raise ConfigError(f"modes[{i}]: need frequency >= 0 and mass > 0")
+    if cfg.motion is not None:
+        a = cfg.motion
+        if cfg.solver.mode != "urans":
+            raise ConfigError("motion needs solver.mode: urans")
+        if not cfg.modes:
+            raise ConfigError("motion needs modes")
+        if a.reduced_frequency <= 0 or a.k_length <= 0 or a.ramp < 0:
+            raise ConfigError("motion: need reduced_frequency, k_length > 0 and ramp >= 0")
+        _validate_moving(cfg, "motion")
+
+
+def _validate_moving(cfg: CaseConfig, name: str) -> None:
+    """Restrictions of the moving-grid terms (grid/motion.py)."""
+    if cfg.numerics.flux != "roe_muscl":
+        raise ConfigError(f"{name} needs numerics.flux: roe_muscl (keep_pe has no grid velocity)")
+    if cfg.numerics.precision != "float64":
+        raise ConfigError(f"{name} needs numerics.precision: float64")
+    if cfg.rans.turbulence.startswith("sa-rc"):
+        raise ConfigError(f"{name}: SA-RC has no unsteady or moving-grid term in DS/Dt; use sa or sa-qcr2000")
 
 
 def _validate_deform(cfg: CaseConfig, choice) -> None:

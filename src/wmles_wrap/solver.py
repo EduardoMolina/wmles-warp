@@ -103,7 +103,11 @@ class Solver:
         self.level = 0 if coarse_of is None else coarse_of.level + 1
         self._coarse: list[Solver] | None = None
         self.aeroelastic = None  # StaticAeroelastic (aeroelastic.py), when coupled
+        self.wing = None  # WingDeformation (aeroelastic.py) of deform.tables or of the beam modes
         self.restart_extra: dict | None = None
+        self.motion = None  # MovingGrid (grid/motion.py): prescribed motion, solver.mode urans
+        self.harmonic = None  # HarmonicMotion (structure/modes.py) of the motion: block
+        self.node_velocity: list[np.ndarray] | None = None  # per parent block, on a moving grid
 
         t0 = _time.perf_counter()
         if coarse_of is None:
@@ -170,7 +174,7 @@ class Solver:
         if coarse_of is None and cfg.deform is not None and cfg.deform.tables is not None:
             from .aeroelastic import apply_prescribed
 
-            apply_prescribed(self)  # R8 step 1: flight shape from the deflection tables
+            self.wing = apply_prescribed(self)  # R8 step 1: flight shape from the deflection tables
         self.setup_time = _time.perf_counter() - t0
 
     def coarse_levels(self) -> list[Solver]:
@@ -386,6 +390,15 @@ class Solver:
             S = -S
         return xf, S
 
+    def wall_velocity(self, b: int, f: int) -> np.ndarray | None:
+        """Grid velocity at the face centroids of a parent block face (None: static grid)."""
+        if self.node_velocity is None:
+            return None
+        from .grid.motion import face_mean
+
+        ax = f // 2
+        return face_mean(self.node_velocity[b], ax, 0 if f % 2 == 0 else self.parent_blocks[b].shape[ax] - 1)
+
     # ---- force monitor ------------------------------------------------------------------------
     FORCE_COLUMNS = FORCE_COLUMNS
 
@@ -466,6 +479,8 @@ class Solver:
         explicit RK3 steps or, with solver.mode: urans, implicit dual-time steps of size run.dt."""
         cfg = self.cfg
         dual = cfg.solver.mode == "urans"
+        if cfg.motion is not None and self.motion is None:
+            self.start_motion()
         n = 0
         t_wall = _time.perf_counter()
         while (nsteps is None or n < nsteps) and (t_end is None or self.time < t_end - 1e-14 * max(1.0, t_end)):
@@ -481,6 +496,8 @@ class Solver:
             self.time += dt
             self.step += 1
             n += 1
+            if self.harmonic is not None:
+                self.harmonic.sample()
             if self.integrator.mass_flux:
                 self.integrator.apply_mass_flux_control(dt, self.time)
             if self._take_stats_sample():
@@ -509,6 +526,19 @@ class Solver:
             if nsteps is None and t_end is None:
                 break
 
+    def start_motion(self) -> None:
+        """Build the forced motion of the ``motion:`` block about the current grid (called by the first
+        ``advance``, after a restart file has been read)."""
+        from .grid.motion import MovingGrid
+        from .structure.modes import HarmonicMotion
+
+        self.harmonic = HarmonicMotion(self)
+        t_prev = (self.restart_extra or {}).get("motion_t_prev") if self.step > 0 else None
+        MovingGrid(self, self.harmonic.positions, None if t_prev is None else float(t_prev))
+        h = self.harmonic
+        log.info("motion: mode %s, omega %.6g (period %.6g, %.4g steps)", h.mode.name, h.omega, h.period,
+                 h.period / self.cfg.run.dt)
+
     def run(self) -> None:
         """Run according to cfg.run: steps/t_end, output, restart cadence (solver.mode: les, urans),
         or the steady implicit iterations (solver.mode: rans), coupled with the beam when an
@@ -522,7 +552,7 @@ class Solver:
                 self.run_steady()
             return
         cfg = self.cfg.run
-        for history in (self.out_dir / "forces.dat", self.out_dir / "subiterations.dat"):
+        for history in (self.out_dir / n for n in ("forces.dat", "subiterations.dat", "motion.dat")):
             if self.step == 0:  # fresh run: start a new history
                 history.unlink(missing_ok=True)
             elif history.exists():  # restart: append, dropping rows written after the restart step
@@ -540,6 +570,8 @@ class Solver:
                 break
             n = min([c - self.step % c for c in chunk_points] + ([target - self.step] if target else []) or [10**9])
             self.advance(nsteps=n, t_end=cfg.t_end, log_every=cfg.log_every)
+            if self.harmonic is not None:
+                self.harmonic.write()
             if cfg.output_every and self.step % cfg.output_every == 0:
                 self.write_output(writer)
                 self.write_stats()
@@ -750,6 +782,8 @@ class Solver:
             if self.turbulence is not None:
                 levels = self.turbulence.parent_nut(self.turbulence.nut_n)
                 extra.update({f"prevnut{b:04d}": a for b, a in enumerate(levels)})
+            if self.motion is not None and self.motion.t_prev is not None:
+                extra["motion_t_prev"] = self.motion.t_prev
         write_restart(path, self.step, self.time, self.parent_states(), self.prec.name, extra)
 
     def read_restart(self, path: str | Path) -> None:

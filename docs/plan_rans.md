@@ -25,7 +25,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R3 | TMR verification: flat plate (2DZP), coflowing jet (2DCJ), bump (2DB), then NACA 0012 | in progress (branch `rans-r3`): TMR open BCs, unlimited κ-MUSCL; 2DZP, 2DB, 2DCJ, NACA 0012 α = 10° done (2DB ~0.5 % offsets open) |
 | R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels, M2 transfers, M3 coarse operators and M4 cycle (linear solver and FGMRES preconditioner) done, M5 (measurements) next |
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | started (branch `rans-r4`): force/moment stopping criterion; SA-RC and SA-QCR2000, validated on TMR NACA 0012 (SA-RC) and 3DSSD (SA-QCR2000) |
-| R6 | Dual-time stepping (URANS) | in progress (branch `rans-r6`): `solver.mode: urans`, BDF2, verified on the isentropic vortex, an unsteady SA MMS, cylinder shedding at Re = 100 and the steady TMR cases; OAT15A buffet open (no grid) |
+| R6 | Dual-time stepping (URANS) | in progress (branch `rans-r6`): `solver.mode: urans`, BDF2, verified on the isentropic vortex, an unsteady SA MMS, cylinder shedding at Re = 100 and the steady TMR cases; OAT15A buffet set up, URANS runs to be done on the GPU node |
 | R7 | DDES / IDDES | not started |
 | R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), then general surface → volume | not started |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
@@ -846,8 +846,18 @@ loop is the LES one (`Solver.advance`), so statistics, `forces.dat`, output and 
 - 2DZP and NACA 0012 II.7 with large steps from the free stream reach the steady RANS forces to 1e-8.
 
 **Open**
-- URANS-SA OAT15A buffet onset and frequency (links to Phase 4): needs a grid or the airfoil coordinates.
-  `verification/naca0012_buffet.py` is an exploratory run on the TMR NACA 0012 grids, not a validation.
+- URANS-SA OAT15A buffet onset and frequency (links to Phase 4): set up on the ONERA "Rizzi" grids, levels
+  1-3 (15 872, 34 816, 63 488 cells; `cases/oat15a/case.yaml`, `verification/oat15a.py`).
+  - Steady RANS-SA: C_D at α = 1.36° 0.01642, 0.01489, 0.01415 on levels 1–3; the residual drops by ~1e-9 up
+    to 2.5° on every grid (3.0° on levels 1 and 3) and stalls above, which is no proof of buffet (local time
+    steps).
+  - URANS: Δt = 0.05 c/U takes 4 subiterations on level 1 (2.5 s/step on one CPU core). Levels 2 and 3 take 20 to
+    60 h per case on the Mac, so the runs go to the GPU node (`verification/oat15a_gpu.sh`; its `check`
+    compares a URANS step on the GPU and on the CPU first). Small 2D cases use a GPU poorly (R4), so the time per step
+    decides whether it pays off.
+- The exploratory NACA 0012 run (`verification/naca0012_buffet.py`, II.6, M = 0.775, Re = 1e7, Δt = 0.05) does
+  not buffet at α = 4, 5 or 6°: the C_L range per 5 c/U falls from 4e-4–7e-3 to below 1e-5 by t ≈ 40, where the
+  runs were stopped. The grid has no refinement at the shock, so this says nothing about the onset.
 - SA-RC uses the steady DS/Dt = u·∇S (logged as a warning); ∂S/∂t would need two more stored tensors.
 - An initial guess extrapolated in time, adaptive Δt, point probes, and time averages on resolved walls
   (`wall{b}_{face}` in `stats.npz` exists for wall-modeled faces only).

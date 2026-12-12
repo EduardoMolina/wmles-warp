@@ -1,0 +1,317 @@
+{
+ "warp": "1.19.0",
+ "python": "3.12.12",
+ "machine": "Linux-7.0.0-1014-aws-x86_64-with-glibc2.39",
+ "device": "cuda:0",
+ "device_name": "NVIDIA A10G",
+ "arguments": {
+  "device": "cuda:0",
+  "n": 128,
+  "levels": "3,2",
+  "reps": 10,
+  "skip": "correct",
+  "no_cpu": false,
+  "out": null
+ },
+ "errors": {},
+ "device_total_memory_gb": 23.686938624,
+ "race": {
+  "pass": true,
+  "relax repeat": {
+   "identical": true,
+   "max_rel_diff": 0.0
+  },
+  "relax 4 partitions": {
+   "identical": true,
+   "max_rel_diff": 0.0
+  },
+  "relax streams": {
+   "identical": true
+  },
+  "relax vs cpu": {
+   "max_rel_diff": 1.1228709706718349e-08
+  },
+  "fgmres repeat": {
+   "identical": true,
+   "max_rel_diff": 0.0
+  },
+  "fgmres 4 partitions": {
+   "identical": true,
+   "max_rel_diff": 0.0
+  },
+  "fgmres streams": {
+   "identical": true
+  },
+  "fgmres vs cpu": {
+   "max_rel_diff": 1.860220457778689e-08
+  },
+  "multigrid repeat": {
+   "identical": true,
+   "max_rel_diff": 0.0
+  },
+  "multigrid 4 partitions": {
+   "identical": true,
+   "max_rel_diff": 0.0
+  },
+  "multigrid streams": {
+   "identical": true
+  },
+  "multigrid vs cpu": {
+   "max_rel_diff": 1.4970893513987614e-08
+  },
+  "coarse operators 4 partitions": {
+   "identical": true
+  },
+  "coarse operators vs cpu": {
+   "max_rel_diff": 4.191730056390952e-07
+  }
+ },
+ "timing": {
+  "float64": {
+   "residual (mean flow, ghosts)": {
+    "ms": 32.152896501429495,
+    "ns_per_cell": 15.33169579574084,
+    "cells": 2097152
+   },
+   "residual (SA)": {
+    "ms": 19.396581999899354,
+    "ns_per_cell": 9.249011039685895,
+    "cells": 2097152
+   },
+   "residual norms (mean flow + SA)": {
+    "ms": 1.573642997755087,
+    "ns_per_cell": 0.7503714550757823,
+    "cells": 2097152
+   },
+   "assemble line blocks (mean flow)": {
+    "ms": 27.766139501181897,
+    "ns_per_cell": 13.23992705401511,
+    "cells": 2097152
+   },
+   "assemble line blocks (SA)": {
+    "ms": 11.77831749919278,
+    "ns_per_cell": 5.616339444729224,
+    "cells": 2097152
+   },
+   "line factorization (mean flow)": {
+    "ms": 4.71960800132365,
+    "ns_per_cell": 2.2504844671838997,
+    "cells": 2097152
+   },
+   "line factorization (SA)": {
+    "ms": 0.18977350009663496,
+    "ns_per_cell": 0.09049105648833988,
+    "cells": 2097152
+   },
+   "line sweep (mean flow)": {
+    "ms": 5.612038998151547,
+    "ns_per_cell": 2.6760287276036965,
+    "cells": 2097152
+   },
+   "line sweep (SA)": {
+    "ms": 1.1138749996462138,
+    "ns_per_cell": 0.5311369894248075,
+    "cells": 2097152
+   },
+   "sweep convergence check": {
+    "ms": 0.5156040006113471,
+    "ns_per_cell": 0.2458591464096771,
+    "cells": 2097152
+   },
+   "outer iteration (relax)": {
+    "ms": 118.48565800028155,
+    "ns_per_cell": 56.49836444868161,
+    "cells": 2097152,
+    "line sweeps": [
+     4,
+     4,
+     4
+    ]
+   },
+   "outer iteration (fgmres)": {
+    "ms": 171.67746599807288,
+    "ns_per_cell": 81.86219501403468,
+    "cells": 2097152,
+    "Krylov vectors": [
+     1,
+     1,
+     1
+    ]
+   },
+   "Krylov preconditioner (4 sweeps + SA)": {
+    "ms": 26.29286300179956,
+    "ns_per_cell": 12.53741407480219,
+    "cells": 2097152
+   },
+   "Krylov Jacobian-free product": {
+    "ms": 47.64640949906607,
+    "ns_per_cell": 22.719578504117045,
+    "cells": 2097152
+   },
+   "Krylov dot products (11 vectors)": {
+    "ms": 5.156745999556733,
+    "ns_per_cell": 2.458928108003966,
+    "cells": 2097152
+   },
+   "Krylov vector update (11 vectors)": {
+    "ms": 1.506736000010278,
+    "ns_per_cell": 0.7184677124072447,
+    "cells": 2097152
+   },
+   "multigrid: restrict state + assemble": {
+    "ms": 4.982928001481923,
+    "ns_per_cell": 2.3760452277574173,
+    "cells": 2097152
+   },
+   "level 1: restrict state": {
+    "ms": 0.5596400005742908,
+    "ns_per_cell": 2.1348571799251204,
+    "cells": 262144
+   },
+   "level 1: assemble operator": {
+    "ms": 3.4038499998132465,
+    "ns_per_cell": 12.984657286885248,
+    "cells": 262144
+   },
+   "level 1: restrict residual": {
+    "ms": 0.14698300037707668,
+    "ns_per_cell": 0.5606956496317927,
+    "cells": 262144
+   },
+   "level 1: prolong correction": {
+    "ms": 0.23359900114883203,
+    "ns_per_cell": 0.8911094709351808,
+    "cells": 262144
+   },
+   "level 2: restrict state": {
+    "ms": 0.5038284998590825,
+    "ns_per_cell": 15.375625606051102,
+    "cells": 32768
+   },
+   "level 2: assemble operator": {
+    "ms": 0.5474994995893212,
+    "ns_per_cell": 16.708358752115515,
+    "cells": 32768
+   },
+   "level 2: restrict residual": {
+    "ms": 0.04939599966746755,
+    "ns_per_cell": 1.507446278914415,
+    "cells": 32768
+   },
+   "level 2: prolong correction": {
+    "ms": 0.05967600009171292,
+    "ns_per_cell": 1.8211669949863563,
+    "cells": 32768
+   },
+   "level 3: restrict state": {
+    "ms": 0.5085789998702239,
+    "ns_per_cell": 124.16479489019139,
+    "cells": 4096
+   },
+   "level 3: assemble operator": {
+    "ms": 0.2589944997453131,
+    "ns_per_cell": 63.231079039383076,
+    "cells": 4096
+   },
+   "level 3: restrict residual": {
+    "ms": 0.045465498260455206,
+    "ns_per_cell": 11.099975161243947,
+    "cells": 4096
+   },
+   "level 3: prolong correction": {
+    "ms": 0.04668099973059725,
+    "ns_per_cell": 11.396728449852844,
+    "cells": 4096
+   },
+   "level 0: line sweep": {
+    "ms": 5.398994999268325,
+    "ns_per_cell": 2.574441432603991,
+    "cells": 2097152
+   },
+   "level 0: linear residual (apply)": {
+    "ms": 2.707682500840747,
+    "ns_per_cell": 1.2911236290172323,
+    "cells": 2097152
+   },
+   "level 1: line sweep": {
+    "ms": 1.1972259999311063,
+    "ns_per_cell": 4.567054748272348,
+    "cells": 262144
+   },
+   "level 1: linear residual (apply)": {
+    "ms": 0.37708650233980734,
+    "ns_per_cell": 1.4384708493797582,
+    "cells": 262144
+   },
+   "level 2: line sweep": {
+    "ms": 0.5475849993672455,
+    "ns_per_cell": 16.71096799826799,
+    "cells": 32768
+   },
+   "level 2: linear residual (apply)": {
+    "ms": 0.13459700130624697,
+    "ns_per_cell": 4.107574502754119,
+    "cells": 32768
+   },
+   "level 3: line sweep": {
+    "ms": 0.3550865003489889,
+    "ns_per_cell": 86.69104012426487,
+    "cells": 4096
+   },
+   "level 3: linear residual (apply)": {
+    "ms": 0.09671649968368001,
+    "ns_per_cell": 23.61242668058594,
+    "cells": 4096
+   },
+   "multigrid V(2,2) cycle, 20 coarse sweeps": {
+    "ms": 34.0388399999938,
+    "ns_per_cell": 16.230983734127904,
+    "cells": 2097152
+   },
+   "outer iteration (multigrid)": {
+    "ms": 137.12182699964615,
+    "ns_per_cell": 65.38478231413181,
+    "cells": 2097152,
+    "cycles": [
+     1,
+     1,
+     1
+    ]
+   },
+   "outer iteration (fgmres + multigrid)": {
+    "ms": 191.27964099970995,
+    "ns_per_cell": 91.20924043641566,
+    "cells": 2097152,
+    "Krylov vectors": [
+     1,
+     1,
+     1
+    ]
+   }
+  },
+  "memory": {
+   "cells": 2097152,
+   "krylov_bytes_per_cell": 719.1630058288574,
+   "jfnk_bytes_per_cell": 1974.250415802002,
+   "jfnk_mg_bytes_per_cell": 2113.3154106140137
+  },
+  "float32": {
+   "residual (mean flow, ghosts)": {
+    "ms": 3.2801029992697295,
+    "ns_per_cell": 1.5640749927853248,
+    "cells": 2097152
+   },
+   "assemble line blocks (mean flow)": {
+    "ms": 25.34711599946604,
+    "ns_per_cell": 12.086446761830349,
+    "cells": 2097152
+   },
+   "line sweep (mean flow)": {
+    "ms": 5.231887000263669,
+    "ns_per_cell": 2.4947581292456,
+    "cells": 2097152
+   }
+  },
+  "sweep_fp64_over_fp32_inputs": 1.0726605903125814
+ }
+}

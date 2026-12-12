@@ -33,7 +33,12 @@ class ExtrudeCfg:
 @dataclass
 class GridCfg:
     file: str
-    format: str = "plot3d"
+    format: str = "plot3d"  # plot3d (binary or formatted) | cgns (structured; HDF5 or ADF)
+    # NASA neutral map file with BC patches and 1-to-1 interfaces (plot3d only). With patch
+    # information (nmf or cgns), blocks are split so that every patch covers whole faces, and
+    # boundaries can select faces by patch label (boundaries[].patches).
+    nmf: str | None = None
+    base: str | None = None  # cgns: CGNSBase_t name (default: the first base)
     scale: float | None = None  # coordinates are divided by flow.ref_length unless overridden
     extrude: ExtrudeCfg | None = None
 
@@ -46,6 +51,16 @@ class FlowCfg:
     ref_length: float = 1.0
     alpha: float = 0.0  # angle of attack [deg] (x-y plane)
     beta: float = 0.0  # sideslip [deg]
+    # reference area (nondimensional, units of ref_length^2) for force coefficients in forces.dat;
+    # None -> only the dimensionless forces and moments are written
+    ref_area: float | None = None
+    # lift axis: lift is this axis made normal to the free stream (y: angle of attack as alpha in
+    # x-y; z: as beta in x-z, e.g. the CRM and TMR NACA 0012 grids); side force = lift x drag
+    lift_axis: str = "y"
+    # moment reference point and length (nondimensional, units of ref_length); moments in the grid
+    # axes, C_M = M / (q_inf ref_area moment_length)
+    moment_center: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    moment_length: float = 1.0
 
 
 @dataclass
@@ -61,7 +76,14 @@ class GasCfg:
 @dataclass
 class NumericsCfg:
     precision: str = "float64"
-    flux: str = "keep_pe"
+    flux: str = "keep_pe"  # keep_pe (LES: + sensor-weighted dissipation) | roe_muscl (steady RANS)
+    muscl_eps: float = 1.0e-3  # roe_muscl: van Albada regularization, relative to free-stream scales
+    # roe_muscl limiter: van_albada (smooth, kappa = 0) or none (unlimited kappa-scheme, as the TMR
+    # verification codes run subsonic cases: CFL3D kappa = 1/3); the limited scheme clips smooth peaks
+    # (NACA 0012 leading edge: +59 % pressure drag on family II.6)
+    limiter: str = "van_albada"
+    muscl_kappa: float = 1.0 / 3.0
+    entropy_fix_linear: float = 0.0  # roe_muscl: Harten fix on the entropy/shear waves (fraction of a)
     sensor: str = "ducros_pressure"  # ducros_pressure | ducros | none
     dissipation: str = "roe"
     cfl: float = 0.8
@@ -109,8 +131,11 @@ class WallModelCfg:
 @dataclass
 class BoundaryCfg:
     type: str
-    faces: list[str]
-    block: int | list[int] | None = None  # None -> all blocks
+    faces: list[str] = field(default_factory=list)  # face names; empty -> any face
+    # patch labels from the grid file (NMF patch names; CGNS BC names, BC types and families);
+    # empty -> any patch. At least one of faces/patches must be given.
+    patches: list[str] = field(default_factory=list)
+    block: int | list[int] | None = None  # None -> all blocks (indices after patch splitting)
     thermal: str = "adiabatic"  # adiabatic | isothermal
     T_wall: float | None = None  # nondimensional (T/T_ref)
     params: dict[str, Any] = field(default_factory=dict)
@@ -139,7 +164,11 @@ class RunCfg:
     stats_every: int = 1
     output_every: int = 0
     stats_start: int = 0
+    # start statistics at this (nondimensional) time instead of a step; takes precedence over
+    # stats_start. Samples are taken on steps that are multiples of stats_every.
+    stats_start_time: float | None = None
     restart_every: int = 0
+    restart_keep: int = 0  # keep only the N most recent periodic restart_*.npz files (0: keep all)
     restart_file: str | None = None
 
 
@@ -158,13 +187,143 @@ class InitCfg:
 class ParallelCfg:
     devices: str | list[str] = "auto"
     partitions: int | str = "auto"
+    # never bisect a parent block along its line axis (wall-normal, else highest aspect ratio), so
+    # implicit line solves see whole lines (RANS); off for LES
+    keep_lines: bool = False
+
+
+@dataclass
+class SolverCfg:
+    mode: str = "les"  # les: explicit SSP-RK3 | rans: steady, implicit pseudo-time (docs/plan_rans.md)
+
+
+@dataclass
+class MultigridCfg:
+    """Geometric multigrid hierarchy for the implicit solver (grid/coarsen.py; docs/plan_rans.md R4)."""
+
+    # coarse levels requested (0: none). Fewer are built when the cell counts stop allowing it;
+    # with levels > 0 the partition cuts are aligned so coarse sub-blocks are halved fine ones.
+    levels: int = 0
+    # an axis is halved only while the half keeps at least this many cells (and the ghost layers)
+    min_cells: int = 2
+    # cycle (rans.linear_solver: multigrid, or rans.preconditioner: multigrid with fgmres): line
+    # sweeps before and after the coarse-grid correction on every level but the coarsest, sweeps on
+    # the coarsest level (one thread per line: a coarse sweep costs ~ the line length, so the
+    # coarsest level should be deep), V or W cycle, cycles per outer iteration (linear_solver:
+    # multigrid; the preconditioner applies one)
+    pre_sweeps: int = 2
+    post_sweeps: int = 2
+    coarse_sweeps: int = 20
+    cycle: str = "V"
+    cycles: int = 1
+
+
+@dataclass
+class ForceCriterionCfg:
+    """One force/moment stopping criterion (rans.force_convergence): satisfied when the half-range
+    (max - min) / 2 of ``field`` over the last ``window`` iterations is <= ``tolerance`` (divided
+    by the window's mean |field| with ``relative``)."""
+
+    field: str = "CL"  # a force-monitor column (Solver.FORCE_COLUMNS: Fx .. CMz)
+    tolerance: float = 1.0e-5
+    window: int = 200  # iterations
+    relative: bool = False
+
+
+@dataclass
+class ForceConvergenceCfg:
+    """Stop the steady iterations once every criterion holds at the same iteration (or when the
+    residual has dropped by rans.tolerance, whichever comes first)."""
+
+    criteria: list[ForceCriterionCfg] = field(default_factory=list)
+    every: int = 1  # force sample interval (iterations); every sample is a row of forces.dat
+
+
+SA_TURBULENCE = ("sa", "sa-rc", "sa-qcr2000", "sa-rc-qcr2000")
+
+
+@dataclass
+class RansCfg:
+    """Steady implicit solver (solver.mode: rans). The residual precision is numerics.precision."""
+
+    # none: laminar | sa: negative Spalart-Allmaras (numerics/sa.py), with the TMR corrections
+    # -rc (Spalart-Shur rotation/curvature, f_r1 on the production) and/or -qcr2000 (quadratic
+    # constitutive relation, C_cr1 = 0.3, in the turbulent stress): sa-rc, sa-qcr2000, sa-rc-qcr2000
+    turbulence: str = "none"
+    nut_inf_ratio: float = 3.0  # free-stream nu tilde / nu (NASA TMR: 3)
+    smoother: str = "zebra"  # zebra (red-black line Gauss-Seidel) | line_jacobi
+    # linear sweeps per outer iteration: stop when max|dQ_new - dQ_old| <= sweep_tolerance max|dQ|
+    # (max norms: independent of the partitioning), after min_sweeps and at most sweeps. The cap
+    # matters on fine grids whose outer cells are thin across the lines (TMR 2DB 353x161: 1457
+    # iterations with 32, 397 with 128); the tolerance test still stops early where it can.
+    sweeps: int = 128
+    min_sweeps: int = 4
+    sweep_tolerance: float = 0.02
+    solve_precision: str = "float32"  # precision of the linear relaxation (Jacobian blocks, dQ)
+    # CUDA streams over which the line kernels of the sub-blocks on one GPU run concurrently (a
+    # sub-block has too few lines to fill a GPU); 1: one after the other. Results do not depend on it
+    line_streams: int = 8
+    cfl_start: float = 5.0
+    cfl_max: float = 1.0e4
+    ser_exponent: float = 1.0  # CFL = cfl_start * (res0 / res)^ser_exponent, capped by cfl_max
+    max_iterations: int = 2000
+    tolerance: float = 1.0e-12  # stop when the residual norm drops by this factor
+    relax_limit: float = 0.5  # largest relative density/pressure change per cell and iteration
+    # dissipation in the implicit operator and its scale (1 = as in a fully upwind residual); roe
+    # matches a Roe residual more closely but can limit-cycle (numerics/implicit.py)
+    # auto: roe when the residual's dissipation is Roe (flux roe_muscl, or keep_pe with dissipation
+    # roe), else rusanov; the operator must not be less dissipative than the residual
+    jacobian: str = "auto"  # auto | rusanov | roe
+    implicit_dissipation: float = 1.25  # > 1: second-order residuals respond more strongly than the first-order operator
+    # roe Jacobian only (the residual is not affected): Harten floors |lambda| >= fix * a of the
+    # acoustic waves and of the entropy/shear waves
+    jacobian_entropy_fix: float = 0.2
+    jacobian_entropy_fix_linear: float = 0.05
+    # linear solver per outer iteration: relax = line relaxation only (defect correction) | fgmres =
+    # FGMRES (numerics/krylov.py) | multigrid = rans.multigrid.cycles cycles of the geometric linear
+    # multigrid (numerics/multigrid.py) in place of the line relaxation
+    linear_solver: str = "relax"
+    # fgmres preconditioner for the mean flow: lines (rans.krylov_sweeps line sweeps) | multigrid
+    # (one cycle); nu tilde always takes line sweeps
+    preconditioner: str = "lines"
+    # fgmres: jfnk = Jacobian-free product with the full residual (inexact Newton) | operator = the
+    # approximate first-order operator (only accelerates the inner solve)
+    krylov_matvec: str = "jfnk"
+    krylov_restart: int = 10  # Krylov vectors (2 m + 1 arrays of vec5 in the solve precision)
+    krylov_tolerance: float = 0.1  # relative drop of the linear residual
+    krylov_sweeps: int = 4  # line sweeps per preconditioner application (0: adaptive, as relax)
+    fd_epsilon: float = 1.0e-7  # jfnk: largest perturbation of Q relative to the free-stream scales
+    krylov_stall: float = 0.99  # a cycle with less drop takes the preconditioner (defect-correction) step
+    multigrid: MultigridCfg = field(default_factory=MultigridCfg)
+    force_convergence: ForceConvergenceCfg = field(default_factory=ForceConvergenceCfg)
+
+
+# force monitor columns (Solver.force_coefficients, forces.dat)
+FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
+VOLUME_FIELDS = ("rho", "u", "v", "w", "p", "T", "mach", "wall_distance", "nut", "mut")
+SURFACE_FIELDS = ("yplus", "cf", "cp", "ch", "p", "T", "q")
 
 
 @dataclass
 class OutputCfg:
     dir: str = "out"
-    fields: list[str] = field(default_factory=lambda: ["rho", "u", "v", "w", "p", "T", "mach"])
+    # volume cell fields; None -> rho u v w p T mach, plus mut (eddy viscosity) with a RANS
+    # turbulence model (see volume_fields)
+    fields: list[str] | None = None
     format: str = "vtm"
+    # fields on the wall faces (wall and wall_modeled), written as surface_*.vtm with every volume
+    # output; [] -> none. yplus (first cell centroid, wall units), cf (vector tau_w / q_inf), cp,
+    # ch (Stanton number q_w / (rho U c_p (T0_inf - T_w)), isothermal walls only), p, T (wall), q
+    # (heat flux into the wall, k dT/dn)
+    surface_fields: list[str] = field(default_factory=lambda: ["yplus", "cf", "cp", "ch"])
+
+
+def volume_fields(cfg: "CaseConfig") -> list[str]:
+    """output.fields, or its default for the mode (RANS with a turbulence model adds mut)."""
+    if cfg.output.fields is not None:
+        return list(cfg.output.fields)
+    base = ["rho", "u", "v", "w", "p", "T", "mach"]
+    return base + ["mut"] if cfg.solver.mode == "rans" and cfg.rans.turbulence != "none" else base
 
 
 @dataclass
@@ -182,6 +341,8 @@ class CaseConfig:
     init: InitCfg = field(default_factory=InitCfg)
     parallel: ParallelCfg = field(default_factory=ParallelCfg)
     output: OutputCfg = field(default_factory=OutputCfg)
+    solver: SolverCfg = field(default_factory=SolverCfg)
+    rans: RansCfg = field(default_factory=RansCfg)
     case_dir: Path = field(default_factory=Path.cwd)
 
     # ---- derived nondimensional constants -------------------------------------------
@@ -201,6 +362,13 @@ class CaseConfig:
     @property
     def grid_path(self) -> Path:
         p = Path(self.grid.file)
+        return p if p.is_absolute() else self.case_dir / p
+
+    @property
+    def nmf_path(self) -> Path | None:
+        if self.grid.nmf is None:
+            return None
+        p = Path(self.grid.nmf)
         return p if p.is_absolute() else self.case_dir / p
 
     @property
@@ -276,9 +444,20 @@ def _validate(cfg: CaseConfig) -> None:
         if val not in allowed:
             raise ConfigError(f"{name}={val!r}; expected one of {allowed}")
 
-    choice(cfg.grid.format, ("plot3d",), "grid.format")
+    choice(cfg.grid.format, ("plot3d", "cgns"), "grid.format")
+    if cfg.grid.nmf is not None and cfg.grid.format != "plot3d":
+        raise ConfigError("grid.nmf is only used with grid.format: plot3d")
+    if cfg.grid.base is not None and cfg.grid.format != "cgns":
+        raise ConfigError("grid.base is only used with grid.format: cgns")
+    if cfg.grid.extrude is not None and (cfg.grid.nmf is not None or cfg.grid.format == "cgns"):
+        raise ConfigError("grid.extrude cannot be combined with patch information (grid.nmf or cgns)")
     choice(cfg.numerics.precision, ("float32", "float64"), "numerics.precision")
-    choice(cfg.numerics.flux, ("keep_pe",), "numerics.flux")
+    choice(cfg.numerics.flux, ("keep_pe", "roe_muscl"), "numerics.flux")
+    choice(cfg.numerics.limiter, ("van_albada", "none"), "numerics.limiter")
+    if not -1.0 <= cfg.numerics.muscl_kappa <= 1.0:
+        raise ConfigError("numerics.muscl_kappa must be in [-1, 1]")
+    if cfg.numerics.muscl_eps <= 0 or cfg.numerics.entropy_fix_linear < 0:
+        raise ConfigError("numerics.muscl_eps must be > 0 and numerics.entropy_fix_linear >= 0")
     choice(cfg.numerics.sensor, ("ducros_pressure", "ducros", "none"), "numerics.sensor")
     choice(cfg.numerics.dissipation, ("roe", "rusanov", "none"), "numerics.dissipation")
     choice(cfg.numerics.rk, ("ssprk3",), "numerics.rk")
@@ -297,9 +476,12 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("flow.mach, flow.reynolds and flow.temperature must be positive")
     if cfg.numerics.ghost_layers < 2:
         raise ConfigError("numerics.ghost_layers must be >= 2")
-    bc_types = ("wall", "wall_modeled", "slip", "farfield", "inflow", "outflow", "extrapolate", "dirichlet")
+    bc_types = ("wall", "wall_modeled", "slip", "farfield", "inflow", "inflow_total", "outflow", "extrapolate",
+                "dirichlet")
     for i, b in enumerate(cfg.boundaries):
         choice(b.type, bc_types, f"boundaries[{i}].type")
+        if not b.faces and not b.patches:
+            raise ConfigError(f"boundaries[{i}]: give faces and/or patches")
         for f in b.faces:
             choice(f, FACE_NAMES, f"boundaries[{i}].faces")
         choice(b.thermal, ("adiabatic", "isothermal"), f"boundaries[{i}].thermal")
@@ -308,6 +490,80 @@ def _validate(cfg: CaseConfig) -> None:
     for i, p in enumerate(cfg.periodic):
         if len(p.translation) != 3:
             raise ConfigError(f"periodic[{i}].translation must have 3 components")
+    choice(cfg.solver.mode, ("les", "rans"), "solver.mode")
+    choice(cfg.rans.turbulence, ("none",) + SA_TURBULENCE, "rans.turbulence")
+    if cfg.rans.nut_inf_ratio < 0:
+        raise ConfigError("rans.nut_inf_ratio must be >= 0")
+    choice(cfg.rans.smoother, ("zebra", "line_jacobi"), "rans.smoother")
+    choice(cfg.rans.solve_precision, ("float32", "float64"), "rans.solve_precision")
+    choice(cfg.rans.jacobian, ("auto", "rusanov", "roe"), "rans.jacobian")
+    if cfg.rans.sweeps < 1 or cfg.rans.max_iterations < 0 or not 1 <= cfg.rans.min_sweeps <= cfg.rans.sweeps:
+        raise ConfigError("rans: need 1 <= min_sweeps <= sweeps and max_iterations >= 0")
+    if cfg.rans.sweep_tolerance < 0:
+        raise ConfigError("rans.sweep_tolerance must be >= 0")
+    if cfg.rans.line_streams < 1:
+        raise ConfigError("rans.line_streams must be >= 1")
+    if not 0 < cfg.rans.cfl_start <= cfg.rans.cfl_max:
+        raise ConfigError("rans: need 0 < cfl_start <= cfl_max")
+    if cfg.rans.jacobian_entropy_fix < 0 or cfg.rans.jacobian_entropy_fix_linear < 0:
+        raise ConfigError("rans.jacobian_entropy_fix(_linear) must be >= 0")
+    if cfg.rans.implicit_dissipation < 0:
+        raise ConfigError("rans.implicit_dissipation must be >= 0")
+    choice(cfg.rans.linear_solver, ("relax", "fgmres", "multigrid"), "rans.linear_solver")
+    choice(cfg.rans.preconditioner, ("lines", "multigrid"), "rans.preconditioner")
+    mgc = cfg.rans.multigrid
+    if cfg.rans.preconditioner == "multigrid" and cfg.rans.linear_solver != "fgmres":
+        raise ConfigError("rans.preconditioner: multigrid needs rans.linear_solver: fgmres "
+                          "(or use rans.linear_solver: multigrid)")
+    if (cfg.rans.linear_solver == "multigrid" or cfg.rans.preconditioner == "multigrid") and mgc.levels < 1:
+        raise ConfigError("multigrid linear solver/preconditioner needs rans.multigrid.levels >= 1")
+    choice(mgc.cycle, ("V", "W"), "rans.multigrid.cycle")
+    if min(mgc.pre_sweeps, mgc.post_sweeps) < 0 or mgc.coarse_sweeps < 1 or mgc.cycles < 1:
+        raise ConfigError("rans.multigrid: need pre_sweeps, post_sweeps >= 0, coarse_sweeps >= 1, cycles >= 1")
+    choice(cfg.rans.krylov_matvec, ("jfnk", "operator"), "rans.krylov_matvec")
+    if cfg.rans.krylov_restart < 1 or cfg.rans.krylov_sweeps < 0:
+        raise ConfigError("rans.krylov_restart must be >= 1 and rans.krylov_sweeps >= 0")
+    if not 0 <= cfg.rans.krylov_tolerance < 1 or cfg.rans.fd_epsilon <= 0:
+        raise ConfigError("rans.krylov_tolerance must be in [0, 1) and rans.fd_epsilon > 0")
+    if not 0 < cfg.rans.krylov_stall <= 1:
+        raise ConfigError("rans.krylov_stall must be in (0, 1]")
+    if cfg.rans.multigrid.levels < 0 or cfg.rans.multigrid.min_cells < 1:
+        raise ConfigError("rans.multigrid: need levels >= 0 and min_cells >= 1")
+    if not 0 < cfg.rans.relax_limit < 1:
+        raise ConfigError("rans.relax_limit must be in (0, 1)")
+    if cfg.rans.turbulence != "none" and cfg.solver.mode != "rans":
+        raise ConfigError("rans.turbulence needs solver.mode: rans")
+    fc = cfg.rans.force_convergence
+    if fc.criteria and cfg.solver.mode != "rans":
+        raise ConfigError("rans.force_convergence needs solver.mode: rans")
+    if fc.every < 1:
+        raise ConfigError("rans.force_convergence.every must be >= 1")
+    for i, c in enumerate(fc.criteria):
+        choice(c.field, FORCE_COLUMNS, f"rans.force_convergence.criteria[{i}].field")
+        if c.tolerance <= 0 or c.window < 1:
+            raise ConfigError(f"rans.force_convergence.criteria[{i}]: need tolerance > 0 and window >= 1")
+        if c.field.startswith("C") and cfg.flow.ref_area is None:
+            raise ConfigError(f"rans.force_convergence.criteria[{i}]: coefficient {c.field} needs flow.ref_area")
+    if cfg.solver.mode == "rans":
+        if cfg.sgs.model != "none":
+            raise ConfigError("solver.mode: rans needs sgs.model: none")
+        if cfg.wall_model.type != "none":
+            raise ConfigError("solver.mode: rans needs wall_model.type: none (wall_modeled faces are no-slip walls)")
+        if cfg.forcing.type == "constant_mass_flux":
+            raise ConfigError("solver.mode: rans does not support forcing.type: constant_mass_flux")
+    if cfg.flow.ref_area is not None and cfg.flow.ref_area <= 0:
+        raise ConfigError("flow.ref_area must be positive")
+    choice(cfg.flow.lift_axis, ("y", "z"), "flow.lift_axis")
+    if len(cfg.flow.moment_center) != 3 or cfg.flow.moment_length <= 0:
+        raise ConfigError("flow.moment_center needs 3 components and flow.moment_length must be positive")
+    for f in cfg.output.fields or []:
+        choice(f, VOLUME_FIELDS, "output.fields")
+    for f in cfg.output.surface_fields:
+        choice(f, SURFACE_FIELDS, "output.surface_fields")
+    if cfg.run.stats_every < 1:
+        raise ConfigError("run.stats_every must be >= 1")
+    if cfg.run.restart_keep < 0:
+        raise ConfigError("run.restart_keep must be >= 0")
     if cfg.grid.extrude is not None and cfg.grid.extrude.nk < 2:
         raise ConfigError("grid.extrude.nk must be >= 2")
 

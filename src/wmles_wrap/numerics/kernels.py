@@ -34,6 +34,7 @@ BC_EXTRAPOLATE = 4
 BC_INFLOW = 5
 BC_OUTFLOW = 6
 BC_DIRICHLET = 7  # filled on the host (verification)
+BC_INFLOW_TOTAL = 8  # subsonic inflow: total pressure, total temperature and flow direction
 
 DISS_NONE, DISS_RUSANOV, DISS_ROE = 0, 1, 2
 SGS_NONE, SGS_VREMAN, SGS_WALE, SGS_SMAGORINSKY = 0, 1, 2, 3
@@ -43,6 +44,9 @@ WM_MAX_POINTS = 64
 # statistics sample vector (float64): means and second moments of primitive variables
 STAT_FIELDS = ("rho", "u", "v", "w", "p", "T", "uu", "vv", "ww", "uv", "uw", "vw", "pp", "TT", "rhou", "mut")
 vec16d = wp.types.vector(len(STAT_FIELDS), wp.float64)
+# wall-modeled face samples (float64): wall pressure (first cell), modeled traction, heat flux
+WALL_FIELDS = ("p", "tw_x", "tw_y", "tw_z", "q")
+vec5d = wp.types.vector(len(WALL_FIELDS), wp.float64)
 VISC_SUTHERLAND, VISC_POWER, VISC_CONSTANT = 0, 1, 2
 
 
@@ -55,6 +59,7 @@ def make_kernels(prec: Precision):
     zero = scalar(0.0)
     one = scalar(1.0)
     half = scalar(0.5)
+    quarter = scalar(0.25)
     two = scalar(2.0)
     two_thirds = scalar(2.0 / 3.0)
     four_thirds = scalar(4.0 / 3.0)
@@ -69,6 +74,7 @@ def make_kernels(prec: Precision):
     # Inside a kernel, Python float literals are float32: scalar(2.0 / 3.0) there computes
     # 2/3 in float32 and then converts, silently losing precision in float64 kernels.
     tiny = scalar(1e-30)
+    smooth_bc = scalar(0.05)  # width (in u_n / a) of the smooth far-field inflow/outflow blend
 
     @wp.struct
     class Params:
@@ -99,6 +105,13 @@ def make_kernels(prec: Precision):
         wm_r: scalar
         wm_iters: int
         wm_iters_warm: int
+        flux_type: int  # 0: KEEP-PE + sensor-weighted dissipation (LES), 1: Roe-MUSCL (steady RANS)
+        muscl_e: vec5  # van Albada regularization (eps * reference)^2 per primitive variable
+        limiter: int  # roe_muscl: 0 van Albada (kappa = 0 average, limited), 1 none (unlimited kappa-scheme)
+        muscl_kappa: scalar  # unlimited kappa-scheme: 1/3 third-order upwind-biased (CFL3D), 0 Fromm, -1 upwind
+        fix_linear: scalar  # Harten entropy fix on the entropy/shear waves (fraction of a), Roe-MUSCL
+        steady: int  # 1: steady solver (solver.mode rans): smooth far-field inflow/outflow switch
+        qcr: scalar  # C_cr1 of the quadratic constitutive relation (SA-QCR2000: 0.3; 0: Boussinesq)
 
     # ---- thermodynamics -----------------------------------------------------------------
     @wp.func
@@ -177,6 +190,52 @@ def make_kernels(prec: Precision):
         return l
 
     @wp.func
+    def euler_flux(W: vec5, S: vec3, p: Params) -> vec5:
+        u = velocity(W)
+        un = wp.dot(u, S)
+        rho_un = W[0] * un
+        m = rho_un * u + W[4] * S
+        H = p.gamma / (p.gamma - one) * W[4] / W[0] + half * wp.dot(u, u)
+        return vec5(rho_un, m[0], m[1], m[2], rho_un * H)
+
+    @wp.func
+    def wall_pressure(W: vec5, un: scalar, p: Params) -> scalar:
+        """Pressure on an impermeable wall face from the reflecting-wall Riemann problem with the
+        first cell W, un = u.n with n out of the cell into the wall: acoustic compression
+        p + rho a un (un > 0) and isentropic expansion p (1 + (gamma-1)/2 un/a)^(2 gamma/(gamma-1))
+        (un < 0; zero at the cavitation limit). C1 at un = 0, where both are p + rho a un."""
+        g = p.gamma
+        a = wp.sqrt(g * W[4] / W[0])
+        pw = W[4] + W[0] * a * un
+        if un < zero:
+            X = wp.max(one + half * (g - one) * un / a, zero)
+            pw = W[4] * wp.pow(X, two * g / (g - one))
+        return pw
+
+    @wp.func
+    def van_albada(a: scalar, b: scalar, e: scalar) -> scalar:
+        """Smooth limited slope (van Albada); unlimited average for |a|, |b| << sqrt(e)."""
+        return (a * (b * b + e) + b * (a * a + e)) / (a * a + b * b + two * e)
+
+    @wp.func
+    def muscl(Wm: vec5, W0: vec5, Wp: vec5, sgn: scalar, p: Params) -> vec5:
+        """Face state of cell W0 towards its neighbour Wp (sgn = +1) or Wm (sgn = -1)."""
+        out = vec5()
+        if p.limiter == 1:
+            # unlimited kappa-scheme: W0 + sgn/4 [(1 - kappa) (away from the face) + (1 + kappa) (towards it)]
+            for k in range(5):
+                fwd = Wp[k] - W0[k]
+                back = W0[k] - Wm[k]
+                if sgn < zero:
+                    fwd = W0[k] - Wm[k]
+                    back = Wp[k] - W0[k]
+                out[k] = W0[k] + sgn * quarter * ((one - p.muscl_kappa) * back + (one + p.muscl_kappa) * fwd)
+        else:
+            for k in range(5):
+                out[k] = W0[k] + sgn * half * van_albada(W0[k] - Wm[k], Wp[k] - W0[k], p.muscl_e[k])
+        return out
+
+    @wp.func
     def roe_dissipation(WL: vec5, WR: vec5, S: vec3, p: Params) -> vec5:
         """|A_n| (U_R - U_L) |S| with Roe averages (Toro, ch. 11)."""
         area = wp.length(S)
@@ -202,6 +261,8 @@ def make_kernels(prec: Precision):
         delta = p.entropy_fix * at
         l1 = harten(unt - at, delta)
         l2 = wp.abs(unt)
+        if p.flux_type == 1 and p.fix_linear > zero:
+            l2 = harten(unt, p.fix_linear * at)
         l5 = harten(unt + at, delta)
         a1 = (dp - rt * at * dun) / (two * at2)
         a5 = (dp + rt * at * dun) / (two * at2)
@@ -281,15 +342,41 @@ def make_kernels(prec: Precision):
                 u_ref = u_o
                 un_ref = un_o
             s = ref[4] / wp.pow(ref[0], p.gamma)
+            ut_ref = u_ref - un_ref * nrm
+            if p.steady == 1:
+                # steady solver: blend inflow/outflow smoothly in u_n (the switch at u_n = 0, e.g. on a
+                # far field parallel to the flow, makes the residual non-smooth and stalls the
+                # implicit iteration)
+                wgt = half * (one + wp.tanh(un_b / (smooth_bc * a_b)))
+                s = wgt * (W1[4] / wp.pow(W1[0], p.gamma)) + (one - wgt) * (p.w_inf[4] / wp.pow(p.w_inf[0], p.gamma))
+                ut_ref = wgt * (u_i - un_i * nrm) + (one - wgt) * (u_o - un_o * nrm)
             rho_b = wp.pow(a_b * a_b / (p.gamma * s), one / g1)
             p_b = rho_b * a_b * a_b / p.gamma
-            u_b = u_ref + (un_b - un_ref) * nrm
+            u_b = ut_ref + un_b * nrm
             Wb = vec5(rho_b, u_b[0], u_b[1], u_b[2], p_b)
         elif bctype == 5:  # subsonic inflow: rho, u from free stream, p extrapolated
             Wb = vec5(p.w_inf[0], p.w_inf[1], p.w_inf[2], p.w_inf[3], W1[4])
             a_o = wp.sqrt(p.gamma * p.w_inf[4] / p.w_inf[0])
             if wp.abs(wp.dot(velocity(p.w_inf), nrm)) > a_o:
                 Wb = p.w_inf
+        elif bctype == 8:
+            # subsonic inflow, total conditions (Carlson, NASA/TM-2011-217181): p0 = p_exit,
+            # T0 = t_wall, flow direction d = u_wall; the outgoing Riemann invariant
+            # R+ = u_n + 2a/(gamma-1) comes from the interior, and a_b solves
+            # a_b^2 + (gamma-1)/2 q^2 = a0^2 with u_n,b = q (d.n) = R+ - 2 a_b/(gamma-1)
+            g1 = p.gamma - one
+            cth = wp.min(wp.dot(u_wall, nrm), -tenth)  # d.n (n outward), kept away from tangential
+            a_i = wp.sqrt(p.gamma * W1[4] / W1[0])
+            rp = wp.dot(velocity(W1), nrm) + two * a_i / g1
+            a02 = p.gamma * p.R * t_wall
+            qa = cth * cth + two / g1
+            qc = half * g1 * rp * rp - a02 * cth * cth
+            a_b = (rp + wp.sqrt(wp.max(rp * rp - qa * qc, zero))) / qa
+            q = wp.max((rp - two * a_b / g1) / cth, zero)
+            q = wp.min(q, wp.sqrt(a02 / (half * g1 + one)))  # at most sonic
+            T_b = t_wall - half * q * q / p.cp
+            p_b = p_exit * wp.pow(T_b / t_wall, p.gamma / g1)
+            Wb = vec5(p_b / (p.R * T_b), q * u_wall[0], q * u_wall[1], q * u_wall[2], p_b)
         elif bctype == 6:  # outflow: p imposed unless supersonic
             a_i = wp.sqrt(p.gamma * W1[4] / W1[0])
             if wp.dot(velocity(W1), nrm) < a_i:
@@ -301,6 +388,9 @@ def make_kernels(prec: Precision):
             if side == 1:
                 g = ng + nc - 1 + m
                 i = ng + nc - m
+            # blocks thinner than ng cells (e.g. one-cell-thick quasi-2D grids): mirror the
+            # last interior cell instead of reading the opposite ghost layers
+            i = wp.min(wp.max(i, ng), ng + nc - 1)
             gi = cell(axis, g, t1, t2)
             ii = cell(axis, i, t1, t2)
             Wi = W[ii[0], ii[1], ii[2]]
@@ -476,9 +566,35 @@ def make_kernels(prec: Precision):
         WL = W[iL, jL, kL]
         WR = W[iR, jR, kR]
         Sf = S[iR, jR, kR]
-        flux = keep_pe_flux(WL, WR, Sf, p)
+        wall_face = (fa == 0 and nodiss_lo == 1) or (fa == nfaces - 1 and nodiss_hi == 1)
+        flux = vec5()
+        if p.flux_type == 1:
+            # Roe-MUSCL: van Albada primitive reconstruction from two cells per side. Wall/slip
+            # faces carry the impermeable-wall flux (0, p_w S, 0) with p_w from the first cell
+            # (wall_pressure). The central average of the mirrored states would add rho u (u.n)
+            # (no-slip mirror) or rho (u.n)^2 n (slip mirror) wherever the first cell has a
+            # wall-normal velocity, which drives cells moving away from a wall further away
+            # (CRM blunt trailing edge at start-up: expansion to vacuum, divergence).
+            if wall_face:
+                pw = scalar(0.0)
+                if fa == 0 and nodiss_lo == 1:
+                    pw = wall_pressure(WR, -wp.dot(velocity(WR), Sf) / wp.length(Sf), p)
+                else:
+                    pw = wall_pressure(WL, wp.dot(velocity(WL), Sf) / wp.length(Sf), p)
+                flux = vec5(zero, pw * Sf[0], pw * Sf[1], pw * Sf[2], zero)
+            else:
+                WLL = W[2 * iL - iR, 2 * jL - jR, 2 * kL - kR]
+                WRR = W[2 * iR - iL, 2 * jR - jL, 2 * kR - kL]
+                QL = muscl(WLL, WL, WR, one, p)
+                QR = muscl(WL, WR, WRR, -one, p)
+                if QL[0] <= zero or QL[4] <= zero or QR[0] <= zero or QR[4] <= zero:
+                    QL = WL
+                    QR = WR
+                flux = half * (euler_flux(QL, Sf, p) + euler_flux(QR, Sf, p)) - half * roe_dissipation(QL, QR, Sf, p)
+        else:
+            flux = keep_pe_flux(WL, WR, Sf, p)
 
-        if p.diss_type > 0:
+        if p.diss_type > 0 and p.flux_type == 0:
             phi = one
             if p.use_sensor > 0:
                 phi = wp.max(th[iL, jL, kL], th[iR, jR, kR])
@@ -509,12 +625,20 @@ def make_kernels(prec: Precision):
             uf = half * (uL + uR)
             mu = viscosity(Tf, p)
             mt = half * (mut[iL, jL, kL] + mut[iR, jR, kR])
-            if (fa == 0 and nodiss_lo == 1) or (fa == nfaces - 1 and nodiss_hi == 1):
+            if wall_face:
                 mt = zero  # no eddy viscosity on wall/slip faces (ghost values are mirrors)
             mue = mu + mt
             kappa = p.cp * (mu / p.prandtl + mt / p.prandtl_t)
             div = gu[0, 0] + gu[1, 1] + gu[2, 2]
             tau = mue * (gu + wp.transpose(gu)) - (two_thirds * mue * div) * wp.identity(n=3, dtype=scalar)
+            if p.qcr > zero and mt > zero:
+                # QCR2000 (Spalart 2000): tau_t,ij -= C_cr1 (O_ik tau_t,jk + O_jk tau_t,ik) with
+                # O = 2 W / sqrt(du_m/dx_n du_m/dx_n), W the rotation tensor; = C_cr1 (O tau_t - tau_t O)
+                gn = wp.sqrt(wp.ddot(gu, gu))
+                if gn > tiny:
+                    tt = mt * (gu + wp.transpose(gu)) - (two_thirds * mt * div) * wp.identity(n=3, dtype=scalar)
+                    om = (gu - wp.transpose(gu)) / gn
+                    tau = tau - p.qcr * (om * tt - tt * om)
             ts = tau * Sf
             fv = vec5(zero, ts[0], ts[1], ts[2], wp.dot(ts, uf) + kappa * wp.dot(gt, Sf))
             # wall-modeled faces: modeled traction tau_w * t and heat flux Q = k dT/dn (n into the
@@ -837,6 +961,43 @@ def make_kernels(prec: Precision):
                      wp.float64(mut[a + ng, b + ng, c + ng]))
         acc[a, b, c] = acc[a, b, c] + smp
 
+    @wp.kernel(module="unique")
+    def k_wall_sample(
+        W: wp.array3d(dtype=vec5),
+        S: wp.array3d(dtype=vec3),
+        axis: int,
+        side: int,
+        ng: int,
+        nc: int,
+        tw: wp.array2d(dtype=vec3),
+        q: wp.array2d(dtype=scalar),
+        p_inf: scalar,
+        accumulate: int,
+        force: wp.array2d(dtype=vec3),
+        acc: wp.array2d(dtype=vec5d),
+    ):
+        """Per wall-modeled face: force exerted by the fluid on the wall (modeled shear plus
+        pressure relative to p_inf, wall pressure = first-cell pressure since the slip-mirror
+        ghost has zero normal pressure gradient) and, if ``accumulate``, float64 sums of
+        WALL_FIELDS."""
+        t1, t2 = wp.tid()
+        fp = ng
+        first = ng
+        sgn = scalar(1.0)
+        if side == 1:
+            fp = ng + nc
+            first = ng + nc - 1
+            sgn = scalar(-1.0)
+        fi = cell(axis, fp, t1 + ng, t2 + ng)
+        Sn = sgn * S[fi[0], fi[1], fi[2]]  # area vector pointing into the fluid (out of the body)
+        ci = cell(axis, first, t1 + ng, t2 + ng)
+        pw = W[ci[0], ci[1], ci[2]][4]
+        t = tw[t1, t2]
+        force[t1, t2] = t * wp.length(Sn) - (pw - p_inf) * Sn
+        if accumulate == 1:
+            acc[t1, t2] = acc[t1, t2] + vec5d(wp.float64(pw), wp.float64(t[0]), wp.float64(t[1]),
+                                              wp.float64(t[2]), wp.float64(q[t1, t2]))
+
     return {
         "Params": Params,
         "mat33": mat33,
@@ -853,4 +1014,5 @@ def make_kernels(prec: Precision):
         "add_momentum": k_add_momentum,
         "stats": k_stats,
         "wall_model": k_wall_model,
+        "wall_sample": k_wall_sample,
     }

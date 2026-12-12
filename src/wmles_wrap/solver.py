@@ -13,8 +13,9 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
-from .config import CaseConfig
+from .config import FACE_NAMES, FORCE_COLUMNS, CaseConfig, volume_fields
 from .grid.block import SubBlock
+from .grid.coarsen import alignment, coarsen_grid, coarsen_subs, coarsening_plan
 from .grid.connectivity import (
     assign_boundary_conditions,
     build_halo_maps,
@@ -24,8 +25,12 @@ from .grid.connectivity import (
     slice_padded_nodes,
 )
 from .grid.metrics import Metrics, compute_metrics
-from .grid.partition import assign_devices, split_blocks
+from .grid.partition import WALL_BC_TYPES, assign_devices, line_axes, split_blocks
+from .grid.patches import SplitGrid, split_at_patches, unsplit
+from .grid.wall_distance import WallDistance, compute_wall_distance, wall_faces
+from .io.cgns import read_cgns
 from .io.extrude import extrude_block
+from .io.nmf import read_nmf
 from .io.output import SnapshotWriter
 from .io.plot3d import read_plot3d
 from .io.restart import read_restart, write_restart
@@ -38,11 +43,19 @@ from .precision import get_precision
 log = logging.getLogger("wmles_wrap")
 
 
-def load_grid(cfg: CaseConfig) -> list[np.ndarray]:
-    """Read, scale, extrude and orient (right-handed) the parent grid blocks."""
-    blocks = read_plot3d(cfg.grid_path)
-    out = []
-    for b, x in enumerate(blocks):
+def load_grid(cfg: CaseConfig) -> SplitGrid:
+    """Read, split at patches (NMF/CGNS), scale, extrude and orient (right-handed) the parent
+    grid blocks. Returns the blocks with the patch labels of their faces."""
+    if cfg.grid.format == "cgns":
+        blocks, patches, _ = read_cgns(cfg.grid_path, base=cfg.grid.base)
+        grid = split_at_patches(blocks, patches)
+    else:
+        blocks = read_plot3d(cfg.grid_path)
+        if cfg.nmf_path is not None:
+            grid = split_at_patches(blocks, read_nmf(cfg.nmf_path, [b.shape[:3] for b in blocks]))
+        else:
+            grid = unsplit(blocks)
+    for b, x in enumerate(grid.blocks):
         if cfg.grid.extrude is not None:
             if x.shape[2] != 1:
                 raise ValueError(f"grid.extrude given but block {b} is already 3D {x.shape}")
@@ -50,12 +63,22 @@ def load_grid(cfg: CaseConfig) -> list[np.ndarray]:
         if min(x.shape[:3]) < 2:
             raise ValueError(f"block {b} has fewer than 2 nodes in a direction: {x.shape}; "
                              "2D grids need grid.extrude")
-        x = x * cfg.grid_scale
-        if _handedness(x) < 0:
+        grid.blocks[b] = x * cfg.grid_scale
+        if _handedness(grid.blocks[b]) < 0:
             log.warning("block %d is left-handed; reversing k index", b)
-            x = np.ascontiguousarray(x[:, :, ::-1])
-        out.append(x)
-    return out
+            grid.flip_k(b)
+    return grid
+
+
+def check_imported_interfaces(grid: SplitGrid, interfaces) -> None:
+    """Every face on a 1-to-1 patch of the grid file must have been matched geometrically."""
+    from .config import FACE_NAMES
+
+    connected = {(i.recv, i.recv_face) for i in interfaces}
+    missing = sorted(grid.interface_faces - connected)
+    if missing:
+        raise ValueError("1-to-1 interfaces in the grid file without a geometric match: "
+                         + ", ".join(f"block {b} {FACE_NAMES[f]}" for b, f in missing))
 
 
 def _handedness(x: np.ndarray) -> float:
@@ -66,7 +89,10 @@ def _handedness(x: np.ndarray) -> float:
 
 
 class Solver:
-    def __init__(self, cfg: CaseConfig):
+    def __init__(self, cfg: CaseConfig, *, coarse_of: Solver | None = None):
+        """``coarse_of``: build the next multigrid level below that solver instead of reading the
+        grid (grid/coarsen.py): its grid with every other node along the coarsened axes, its
+        sub-blocks with halved ranges on the same devices, its line axes, no turbulence model."""
         init_warp()
         self.cfg = cfg
         self.prec = get_precision(cfg.numerics.precision)
@@ -74,32 +100,81 @@ class Solver:
         self.gas = GasModel.from_config(cfg)
         self.step = 0
         self.time = 0.0
+        self.level = 0 if coarse_of is None else coarse_of.level + 1
+        self._coarse: list[Solver] | None = None
 
         t0 = _time.perf_counter()
-        self.parent_blocks = load_grid(cfg)
+        if coarse_of is None:
+            self.grid = load_grid(cfg)
+        else:
+            self.grid = coarsen_grid(coarse_of.grid, coarse_of.mg_plan[0])
+        self.parent_blocks = self.grid.blocks
         parents = parent_blocks_as_subs(self.parent_blocks)
         translations = [p.translation for p in cfg.periodic]
-        self.interfaces = detect_interfaces(parents, translations)  # parent level
+        self.interfaces = detect_interfaces(parents, translations, bc_faces=self.grid.bc_faces)  # parent level
+        check_imported_interfaces(self.grid, self.interfaces)
         build_padded_nodes(parents, self.interfaces, self.ng)
 
-        self.devices = resolve_devices(cfg.parallel.devices)
-        self.peer = enable_peer_access(self.devices)
-        nparts = resolve_partitions(cfg.parallel.partitions, self.devices)
-        self.subs: list[SubBlock] = split_blocks(self.parent_blocks, nparts, min_cells=max(4, self.ng))
-        self.device_load = assign_devices(self.subs, self.devices)
+        if coarse_of is None:
+            self.devices = resolve_devices(cfg.parallel.devices)
+            self.peer = enable_peer_access(self.devices)
+            nparts = resolve_partitions(cfg.parallel.partitions, self.devices)
+            self.line_axes: list[int] | None = None  # per parent block, with parallel.keep_lines
+            if cfg.parallel.keep_lines or cfg.solver.mode == "rans":
+                assign_boundary_conditions(parents, self.interfaces, cfg.boundaries, self.grid.labels)
+                walls = {(p.id, f) for p in parents for f, bc in p.face_bc.items() if bc.type in WALL_BC_TYPES}
+                self.line_axes = line_axes(self.parent_blocks, walls)
+            mg = cfg.rans.multigrid
+            # coarsening factors of the levels below this one (rans only)
+            self.mg_plan = (coarsening_plan(self.parent_blocks, mg.levels, max(mg.min_cells, self.ng))
+                            if cfg.solver.mode == "rans" and mg.levels > 0 else [])
+            if 0 < len(self.mg_plan) < mg.levels:
+                log.warning("rans.multigrid.levels = %d: the grid allows only %d coarse levels",
+                            mg.levels, len(self.mg_plan))
+            align = alignment(self.mg_plan, len(self.parent_blocks)) if self.mg_plan else None
+            self.subs: list[SubBlock] = split_blocks(self.parent_blocks, nparts, min_cells=max(4, self.ng),
+                                                     keep_axes=self.line_axes, align=align)
+            self.device_load = assign_devices(self.subs, self.devices)
+        else:
+            self.devices, self.peer = coarse_of.devices, coarse_of.peer
+            # the fine line axes: coarse lines are then the fine (whole) lines halved
+            self.line_axes = coarse_of.line_axes
+            self.mg_plan = coarse_of.mg_plan[1:]
+            self.subs = coarsen_subs(coarse_of.subs, coarse_of.mg_plan[0], self.parent_blocks)
+            self.device_load = {d: sum(s.ncells for s in self.subs if s.device == d) for d in self.devices}
         slice_padded_nodes(self.subs, parents, self.ng)
-        assign_boundary_conditions(self.subs, self.interfaces, cfg.boundaries)
+        assign_boundary_conditions(self.subs, self.interfaces, cfg.boundaries, self.grid.labels)
 
         self.metrics: dict[int, Metrics] = {
             s.id: compute_metrics(s.xp, self.prec, s.device) for s in self.subs
         }
         self.halo = HaloExchanger(self.subs, build_halo_maps(self.subs, self.interfaces, self.ng))
+        self._wall_distance: WallDistance | None = None
+        self._surface_writer: SnapshotWriter | None = None
         self.U = {s.id: self._alloc_state(s) for s in self.subs}
         self.init_freestream()
+        self.turbulence = None
         self.integrator = Integrator(self)
-        if cfg.init.type == "channel":
+        if cfg.solver.mode == "rans" and cfg.rans.turbulence.startswith("sa") and self.level == 0:
+            from .numerics.sa import SAModel
+
+            self.turbulence = SAModel(self)
+        if cfg.init.type == "channel" and self.level == 0:
             self.init_channel()
         self.setup_time = _time.perf_counter() - t0
+
+    def coarse_levels(self) -> list[Solver]:
+        """The multigrid levels below this one (rans.multigrid), finest first, built on first use."""
+        if self._coarse is None:
+            self._coarse = []
+            cur = self
+            while cur.mg_plan:
+                cur = Solver(self.cfg, coarse_of=cur)
+                self._coarse.append(cur)
+            if self._coarse:
+                log.info("multigrid: %d coarse levels, cells %s", len(self._coarse),
+                         " / ".join(str(sum(s.ncells for s in lev.subs)) for lev in [self, *self._coarse]))
+        return self._coarse
 
     # ---- state ------------------------------------------------------------------------------
     def _alloc_state(self, s: SubBlock) -> wp.array:
@@ -167,11 +242,14 @@ class Solver:
             self.integrator.forcing_history.clear()
 
     def write_stats(self) -> Path | None:
-        """Write time-averaged fields (vtm) and per-parent-block arrays (npz)."""
+        """Write time-averaged fields (vtm) and per-parent-block arrays (npz). Wall-modeled faces
+        add ``wall{b:04d}_{face}`` (means of WALL_FIELDS), ``wallxf...`` (face centroids) and
+        ``wallS...`` (face area vectors pointing into the fluid)."""
         I = self.integrator
         if I.stats_count == 0:
             return None
-        from .numerics.kernels import STAT_FIELDS
+        from .config import FACE_NAMES
+        from .numerics.kernels import STAT_FIELDS, WALL_FIELDS
 
         blocks = []
         parent = [np.zeros(tuple(n - 1 for n in x.shape[:3]) + (len(STAT_FIELDS),)) for x in self.parent_blocks]
@@ -182,11 +260,138 @@ class Solver:
             parent[s.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = np.stack([m[k] for k in STAT_FIELDS], -1)
         writer = SnapshotWriter(self.out_dir, basename="stats")
         path = writer.write(self.step, self.time, blocks)
+        walls = {}
+        for (b, f), a in self._parent_wall_sums().items():
+            key = f"{b:04d}_{FACE_NAMES[f]}"
+            xf, S = self._wall_face_geometry(b, f)
+            walls.update({f"wall{key}": a / I.stats_count, f"wallxf{key}": xf, f"wallS{key}": S})
         np.savez(self.out_dir / "stats.npz", fields=np.array(STAT_FIELDS), count=I.stats_count, step=self.step,
                  time=self.time, **{f"block{b:04d}": a for b, a in enumerate(parent)},
                  **{f"xc{b:04d}": self._parent_centroids(b) for b in range(len(parent))},
-                 forcing=np.array(I.forcing_history))
+                 forcing=np.array(I.forcing_history), wall_fields=np.array(WALL_FIELDS), **walls)
         return path
+
+    # ---- statistics in parent-block layout (stats.npz, restart) -------------------------------
+    def _parent_stats_sums(self) -> list[np.ndarray]:
+        """Raw (un-normalized) cell statistics sums per parent block."""
+        from .numerics.kernels import STAT_FIELDS
+
+        out = [np.zeros(tuple(n - 1 for n in x.shape[:3]) + (len(STAT_FIELDS),)) for x in self.parent_blocks]
+        for s in self.subs:
+            if s.id in self.integrator.stats:
+                lo, hi = s.lo, s.hi
+                a = self.integrator.stats[s.id].numpy()
+                out[s.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = a.reshape(a.shape[:3] + (len(STAT_FIELDS),))
+        return out
+
+    def _wall_slices(self, s: SubBlock, ax: int) -> tuple[slice, slice]:
+        """Slices of a sub-block's wall face (tangential cells) in the parent face array."""
+        t = [a for a in range(3) if a != ax]
+        return slice(s.lo[t[0]], s.hi[t[0]]), slice(s.lo[t[1]], s.hi[t[1]])
+
+    def _parent_face_arrays(self, values: dict[tuple[int, int, int], np.ndarray]) -> dict[tuple[int, int], np.ndarray]:
+        """Assemble per-sub-block face arrays {(sid, axis, side): (n_t1, n_t2[, ...])} into
+        parent-face arrays {(parent block, face): ...}."""
+        out: dict[tuple[int, int], np.ndarray] = {}
+        subs = {s.id: s for s in self.subs}
+        for (sid, ax, side), a in values.items():
+            s = subs[sid]
+            key = (s.parent, 2 * ax + side)
+            if key not in out:
+                pnc = [n - 1 for n in s.parent_nn]
+                out[key] = np.zeros(tuple(pnc[t] for t in range(3) if t != ax) + a.shape[2:])
+            out[key][self._wall_slices(s, ax)] = a
+        return out
+
+    def _parent_wall_sums(self) -> dict[tuple[int, int], np.ndarray]:
+        """(parent block, face) -> raw sums (n_t1, n_t2, len(WALL_FIELDS)) on wall-modeled faces."""
+        return self._parent_face_arrays(self.integrator.wall_sums())
+
+    def _wall_face_geometry(self, b: int, f: int) -> tuple[np.ndarray, np.ndarray]:
+        """Face centroids and area vectors (pointing into the fluid) of a parent block face."""
+        x = self.parent_blocks[b]
+        ax, side = f // 2, f % 2
+
+        def layer(idx):
+            P = np.take(x, idx, axis=ax)
+            return P, 0.25 * (P[:-1, :-1] + P[1:, :-1] + P[:-1, 1:] + P[1:, 1:])
+
+        P, xf = layer(0 if side == 0 else x.shape[ax] - 1)
+        _, x2 = layer(1 if side == 0 else x.shape[ax] - 2)
+        S = 0.5 * np.cross(P[1:, 1:] - P[:-1, :-1], P[:-1, 1:] - P[1:, :-1])
+        if np.sum(S * (x2 - xf)) < 0:
+            S = -S
+        return xf, S
+
+    # ---- force monitor ------------------------------------------------------------------------
+    FORCE_COLUMNS = FORCE_COLUMNS
+
+    def force_axes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(drag, lift, side) unit vectors: drag along the free stream, lift = flow.lift_axis made
+        normal to it, side = lift x drag."""
+        _, u, v, w, _ = self.gas.freestream(self.cfg.flow.alpha, self.cfg.flow.beta)
+        drag = np.array([u, v, w]) / np.linalg.norm([u, v, w])
+        up = np.eye(3)["xyz".index(self.cfg.flow.lift_axis)]
+        lift = up - (up @ drag) * drag
+        lift /= np.linalg.norm(lift)
+        return drag, lift, np.cross(lift, drag)
+
+    def force_coefficients(self) -> np.ndarray:
+        """FORCE_COLUMNS on all wall faces (resolved and wall-modeled; post/surface.py): force of the
+        fluid (shear plus pressure relative to p_inf), C_L, C_D, C_S (flow.lift_axis), moment about
+        flow.moment_center in the grid axes and C_M = M / (q_inf ref_area moment_length), with
+        q_inf = 1/2. Coefficients are NaN without flow.ref_area; all NaN without walls."""
+        from .post.surface import loads, surface_data
+
+        walls = surface_data(self)
+        if not walls:
+            return np.full(len(self.FORCE_COLUMNS), np.nan)
+        fl = self.cfg.flow
+        F, M = loads(walls, self.gas.R, fl.moment_center)  # p_inf = rho R T = R
+        c = np.full(6, np.nan)
+        if fl.ref_area:
+            qa = 0.5 * fl.ref_area
+            drag, lift, side = self.force_axes()
+            c = np.array([F @ lift, F @ drag, F @ side, *M / fl.moment_length]) / qa
+        return np.array([*F, *c[:3], *M, *c[3:]])
+
+    def has_walls(self) -> bool:
+        return bool(wall_faces(self.subs))
+
+    def _log_forces(self, step: int | None = None) -> str:
+        """Append a row (step, time, FORCE_COLUMNS) to forces.dat; returns a summary for the log."""
+        return self._force_summary(self._force_row(step))
+
+    def _force_row(self, step: int | None = None) -> np.ndarray:
+        """FORCE_COLUMNS of the current state, appended to forces.dat as (step, time, columns); a
+        second call at the same step (steady runs: log line and convergence sample) reuses the row."""
+        step = self.step if step is None else step
+        cached = getattr(self, "_last_force", None)
+        if cached is not None and cached[0] == step and cached[1] == self.time:
+            return cached[2]
+        c = self.force_coefficients()
+        path = self.out_dir / "forces.dat"
+        new = not path.exists()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as fh:
+            if new:
+                fh.write("# step time " + " ".join(self.FORCE_COLUMNS)
+                         + "  (all wall faces, nondimensional; moments about flow.moment_center; "
+                           "time 0 in steady runs)\n")
+            fh.write(f"{step} {self.time:.10e} " + " ".join(f"{v:.10e}" for v in c) + "\n")
+        self._last_force = (step, self.time, c)
+        return c
+
+    def _force_summary(self, c: np.ndarray) -> str:
+        return (f"  CL {c[3]:.5f} CD {c[4]:.5f} CM {c[10]:.5f}" if self.cfg.flow.ref_area
+                else f"  F {c[0]:.4e} {c[1]:.4e} {c[2]:.4e}")
+
+    def _take_stats_sample(self) -> bool:
+        r = self.cfg.run
+        if r.stats_start_time is not None:
+            t0 = r.stats_start_time
+            return self.step % r.stats_every == 0 and self.time >= t0 - 1e-12 * max(1.0, abs(t0))
+        return bool(r.stats_start) and self.step >= r.stats_start and (self.step - r.stats_start) % r.stats_every == 0
 
     def _parent_centroids(self, b: int) -> np.ndarray:
         x = self.parent_blocks[b]
@@ -208,8 +413,7 @@ class Solver:
             n += 1
             if self.integrator.mass_flux:
                 self.integrator.apply_mass_flux_control(dt, self.time)
-            if cfg.run.stats_start and self.step >= cfg.run.stats_start and \
-                    (self.step - cfg.run.stats_start) % max(cfg.run.stats_every, 1) == 0:
+            if self._take_stats_sample():
                 self.integrator.accumulate_stats()
             if log_every and self.step % log_every == 0:
                 res = self.integrator.residual_norms()
@@ -220,6 +424,8 @@ class Solver:
                     extra = f"  forcing {self.integrator.forcing_history[-1][1]:.4e}"
                 if any(d.wm for d in self.integrator.data.values()):
                     extra += f"  u_tau(wm) {self.integrator.wall_friction_velocity():.5f}"
+                if self.has_walls():
+                    extra += self._log_forces()
                 log.info("step %8d  t %.6e  dt %.3e  res(rho,rhoE) %.3e %.3e  %.3g Mcell-steps/s%s",
                          self.step, self.time, dt, res[0], res[4], ncell * n / el / 1e6, extra)
                 if not np.all(np.isfinite(res)):
@@ -228,8 +434,19 @@ class Solver:
                 break
 
     def run(self) -> None:
-        """Run according to cfg.run: steps/t_end, output, restart cadence."""
+        """Run according to cfg.run: steps/t_end, output, restart cadence (solver.mode: les), or
+        the steady implicit iterations (solver.mode: rans)."""
+        if self.cfg.solver.mode == "rans":
+            self.run_steady()
+            return
         cfg = self.cfg.run
+        forces = self.out_dir / "forces.dat"
+        if self.step == 0:  # fresh run: start a new force history
+            forces.unlink(missing_ok=True)
+        elif forces.exists():  # restart: append, dropping rows written after the restart step
+            keep = [ln for ln in forces.read_text().splitlines(keepends=True)
+                    if ln.startswith("#") or int(ln.split()[0]) <= self.step]
+            forces.write_text("".join(keep))
         writer = SnapshotWriter(self.out_dir)
         self.write_output(writer)
         target = cfg.steps if cfg.steps > 0 else None
@@ -246,10 +463,67 @@ class Solver:
                 self.write_stats()
             if cfg.restart_every and self.step % cfg.restart_every == 0:
                 self.write_restart(self.out_dir / f"restart_{self.step:08d}.npz")
+                if cfg.restart_keep > 0:
+                    for old in sorted(self.out_dir.glob("restart_[0-9]*.npz"))[:-cfg.restart_keep]:
+                        old.unlink()
         if not cfg.output_every or self.step % cfg.output_every != 0:
             self.write_output(writer)
         self.write_stats()
         self.write_restart(self.out_dir / "restart_final.npz")
+
+    def run_steady(self) -> bool:
+        """Implicit pseudo-time iterations to a steady state (numerics/implicit.py): until the
+        residual has dropped by rans.tolerance, every rans.force_convergence criterion holds
+        (post/convergence.py) or rans.max_iterations. Writes the convergence history
+        (convergence.dat), the force history (forces.dat: every log line and force sample), the
+        final field and a restart. Returns True unless the iteration limit stopped the run."""
+        from .numerics.implicit import ImplicitSolver
+        from .post.convergence import ForceConvergence
+
+        if getattr(self, "implicit", None) is None:
+            self.implicit = ImplicitSolver(self)
+        imp = self.implicit
+        fc = ForceConvergence(self.cfg.rans.force_convergence)
+        if fc and not self.has_walls():
+            raise ValueError("rans.force_convergence needs wall boundaries (forces are integrated over walls)")
+        monitor = stop = None
+        sampled = {}  # iteration -> all criteria hold (each due iteration enters the windows once)
+
+        def sample() -> bool:
+            it = imp.iteration
+            if it not in sampled:
+                sampled.clear()
+                sampled[it] = fc.add(it, self._force_row(step=it))
+            return sampled[it]
+
+        if self.has_walls():
+            if imp.iteration == 0:  # fresh run: start a new force history
+                (self.out_dir / "forces.dat").unlink(missing_ok=True)
+                self._last_force = None
+
+            def monitor():
+                if fc.due(imp.iteration):
+                    sample()  # the status in the log line includes this iteration
+                text = self._force_summary(self._force_row(step=imp.iteration))
+                return text + (f"  [{fc.status()}]" if fc else "")
+
+        if fc:
+            def stop():
+                return fc.due(imp.iteration) and sample()
+
+        converged = imp.run(log_every=self.cfg.run.log_every, history_file=self.out_dir / "convergence.dat",
+                            monitor=monitor, stop=stop)
+        self.step = imp.iteration
+        drop = imp.history[-1][2] / imp.res0 if imp.history else float("nan")
+        if imp.stop_reason == "stop":
+            log.info("steady solver: forces converged after %d iterations (residual drop %.3e): %s",
+                     self.step, drop, fc.status())
+        else:
+            log.info("steady solver %s after %d iterations (residual drop %.3e)",
+                     "converged" if converged else "stopped", self.step, drop)
+        self.write_output()
+        self.write_restart(self.out_dir / "restart_final.npz")
+        return converged
 
     def interior(self, a: np.ndarray) -> np.ndarray:
         g = self.ng
@@ -278,23 +552,123 @@ class Solver:
         p = Path(self.cfg.output.dir)
         return p if p.is_absolute() else self.cfg.case_dir / p
 
+    def wall_distance(self) -> WallDistance:
+        """Distance from every padded cell centroid to the nearest wall (BVH selection, float64
+        distance; see grid/wall_distance.py). Computed on first use."""
+        if self._wall_distance is None:
+            self._wall_distance = compute_wall_distance(self.subs, self.parent_blocks, self.prec, self.ng)
+        return self._wall_distance
+
+    def set_wall_distance(self, fn) -> None:
+        """Replace the wall distance by ``fn(x) -> d`` at the padded cell centroids (verification,
+        e.g. manufactured solutions without walls)."""
+        from .grid.wall_distance import WallDistance, WallSurface
+
+        d, face = {}, {}
+        for sb in self.subs:
+            xc = self.metrics[sb.id].xc.numpy().astype(np.float64)
+            d[sb.id] = wp.array(np.asarray(fn(xc)).astype(self.prec.np_dtype), dtype=self.prec.scalar,
+                                device=sb.device)
+            face[sb.id] = wp.full(xc.shape[:3], -1, dtype=wp.int32, device=sb.device)
+        self._wall_distance = WallDistance(face, d, WallSurface(np.zeros((0, 3)), np.zeros((0, 3), np.int32),
+                                                                np.zeros(3)))
+
     def write_output(self, writer: SnapshotWriter | None = None) -> Path:
+        """Volume fields (volume_fields(cfg)) as flow_*.vtm and, with output.surface_fields and
+        walls, the surface fields as surface_*.vtm (one .pvd each)."""
         writer = writer or SnapshotWriter(self.out_dir)
         blocks = []
-        fields = self.cfg.output.fields
+        fields = volume_fields(self.cfg)
         for s in self.subs:
             prim = self.gas.primitives(self.interior(self.U[s.id].numpy()).astype(np.float64))
             data = {k: prim[k] for k in fields if k in prim}
             data["volume"] = self.interior(self.metrics[s.id].vol.numpy()).astype(np.float64)
+            if "wall_distance" in fields:
+                data["wall_distance"] = self.interior(self.wall_distance().d[s.id].numpy()).astype(np.float64)
+            if "nut" in fields and self.turbulence is not None:
+                data["nut"] = self.interior(self.turbulence.nut[s.id].numpy()).astype(np.float64)
+            if "mut" in fields:  # eddy viscosity: RANS model or SGS model, as of the last residual
+                data["mut"] = self.interior(self.integrator.data[s.id].mut.numpy()).astype(np.float64)
             blocks.append((f"block{s.parent}_part{s.id}", s.x, data))
-        return writer.write(self.step, self.time, blocks)
+        path = writer.write(self.step, self.time, blocks)
+        if self.cfg.output.surface_fields and self.has_walls():
+            self.write_surface()
+        return path
+
+    def write_surface(self) -> Path:
+        """Wall faces as 2D structured grids with output.surface_fields (post/surface.py), one
+        block per parent face (block{b}_{face}); ch only on isothermal walls."""
+        from .post.surface import stanton, surface_data
+
+        if self._surface_writer is None:
+            self._surface_writer = SnapshotWriter(self.out_dir, basename="surface")
+        q_inf = 0.5
+        blocks = []
+        for (b, f), wd in sorted(surface_data(self).items()):
+            x = self.parent_blocks[b]
+            ax = f // 2
+            nodes = np.take(x, 0 if f % 2 == 0 else x.shape[ax] - 1, axis=ax)[:, :, None, :]
+            avail = {"yplus": wd.yplus, "cf": wd.tau / q_inf, "cp": wd.cp, "p": wd.p, "T": wd.T, "q": wd.q}
+            if wd.isothermal:
+                avail["ch"] = stanton(self, wd)
+            data = {k: avail[k][:, :, None] for k in self.cfg.output.surface_fields if k in avail}
+            blocks.append((f"block{b}_{FACE_NAMES[f]}", nodes, data))
+        return self._surface_writer.write(self.step, self.time, blocks)
 
     def write_restart(self, path: str | Path) -> None:
-        write_restart(path, self.step, self.time, self.parent_states(), self.prec.name)
+        """State per parent block, the wall-model state (tau_w, q: the equilibrium model resumes
+        warm-started, as in an uninterrupted run) and, once sampling has started, the accumulated
+        statistics sums (so long averaging windows survive interruptions)."""
+        from .config import FACE_NAMES
+
+        extra = {}
+        I = self.integrator
+        wm = {(sid, ax, sd): f for sid, d in I.data.items() for (ax, sd), f in d.wm.items()}
+        if wm and all(f.warm for f in wm.values()):
+            tw = self._parent_face_arrays({k: f.tw.numpy().astype(np.float64) for k, f in wm.items()})
+            q = self._parent_face_arrays({k: f.q.numpy().astype(np.float64) for k, f in wm.items()})
+            extra.update({f"wmtw{b:04d}_{FACE_NAMES[f]}": a for (b, f), a in tw.items()})
+            extra.update({f"wmq{b:04d}_{FACE_NAMES[f]}": a for (b, f), a in q.items()})
+        if I.stats_count > 0:
+            extra["stats_count"] = I.stats_count
+            extra.update({f"stats{b:04d}": a for b, a in enumerate(self._parent_stats_sums())})
+            extra.update({f"wallsum{b:04d}_{FACE_NAMES[f]}": a for (b, f), a in self._parent_wall_sums().items()})
+        if self.turbulence is not None:
+            extra.update({f"nut{b:04d}": a for b, a in enumerate(self.turbulence.parent_nut())})
+        write_restart(path, self.step, self.time, self.parent_states(), self.prec.name, extra)
 
     def read_restart(self, path: str | Path) -> None:
-        self.step, self.time, states = read_restart(path)
+        from .config import FACE_NAMES
+
+        self.step, self.time, states, extra = read_restart(path, with_extra=True)
         self.load_parent_states(states)
+        if self.turbulence is not None and "nut0000" in extra:
+            self.turbulence.load_parent_nut([extra[f"nut{b:04d}"] for b in range(len(states))])
+        for d in self.integrator.data.values():
+            s = d.sub
+            for (ax, side), f in d.wm.items():
+                key = f"{s.parent:04d}_{FACE_NAMES[2 * ax + side]}"
+                if f"wmtw{key}" in extra:
+                    sl = self._wall_slices(s, ax)
+                    f.tw = wp.array(np.ascontiguousarray(extra[f"wmtw{key}"][sl]).astype(self.prec.np_dtype),
+                                    dtype=self.prec.vec3, device=s.device)
+                    f.q = wp.array(np.ascontiguousarray(extra[f"wmq{key}"][sl]).astype(self.prec.np_dtype),
+                                   dtype=self.prec.scalar, device=s.device)
+                    f.warm = True
+        if "stats_count" not in extra:
+            return
+        cell, wall = {}, {}
+        for s in self.subs:
+            lo, hi = s.lo, s.hi
+            cell[s.id] = extra[f"stats{s.parent:04d}"][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+        for sid, d in self.integrator.data.items():
+            s = d.sub
+            for ax, side in d.wm:
+                key = f"wallsum{s.parent:04d}_{FACE_NAMES[2 * ax + side]}"
+                if key in extra:
+                    wall[(sid, ax, side)] = extra[key][self._wall_slices(s, ax)]
+        self.integrator.set_stats_sums(int(extra["stats_count"]), cell, wall)
+        log.info("restart: resumed statistics with %d samples", int(extra["stats_count"]))
 
     # ---- diagnostics ------------------------------------------------------------------------
     def summary(self) -> str:
@@ -304,6 +678,15 @@ class Solver:
             f"precision        : {self.prec.name}",
             f"devices          : {self.devices}",
             f"parent blocks    : {[tuple(x.shape[:3]) for x in self.parent_blocks]} (nodes)",
+        ]
+        split = any(o != (b, (0, 0, 0)) for b, o in enumerate(self.grid.origin))
+        for b, x in enumerate(self.parent_blocks):
+            fb, lo = self.grid.origin[b]
+            lab = {FACE_NAMES[f]: "/".join(v) for f, v in sorted(self.grid.labels[b].items())}
+            if split or lab:
+                rng = ", ".join(f"{l}:{l + n - 1}" for l, n in zip(lo, x.shape[:3]))
+                lines.append(f"  parent {b:3d} = file block {fb} nodes [{rng}] patches {lab}")
+        lines += [
             f"total cells      : {sum(s.ncells for s in self.subs):,}",
             f"sub-blocks       : {len(self.subs)}",
         ]
@@ -311,6 +694,15 @@ class Solver:
             bcs = {FACE_NAMES[f]: b.type for f, b in s.face_bc.items()}
             lines.append(f"  sub {s.id:3d} parent {s.parent} cells {s.nc} on {s.device} bc {bcs}")
         lines.append(f"device load      : {self.device_load}")
+        if self.line_axes is not None:
+            lines.append(f"line axes        : {['ijk'[a] for a in self.line_axes]} (kept whole by the partitioner)")
+        if self.cfg.solver.mode == "rans":
+            r = self.cfg.rans
+            from .numerics.implicit import jacobian_type
+
+            lines.append(f"steady solver    : {r.smoother}, {r.sweeps} sweeps, {jacobian_type(self.cfg)} Jacobian "
+                         f"x {r.implicit_dissipation} (floor {r.jacobian_entropy_fix:g}), turbulence {r.turbulence}, "
+                         f"residual {self.prec.name} / solve {r.solve_precision}, CFL {r.cfl_start:g} -> {r.cfl_max:g}")
         nper = sum(1 for i in self.interfaces if i.periodic)
         lines.append(f"block interfaces : {len(self.interfaces)} one-sided ({nper} periodic)")
         gcl = max(m.gcl_max() for m in self.metrics.values())

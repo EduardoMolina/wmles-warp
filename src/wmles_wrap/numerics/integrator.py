@@ -21,6 +21,7 @@ from .kernels import (
     BC_EXTRAPOLATE,
     BC_FARFIELD,
     BC_INFLOW,
+    BC_INFLOW_TOTAL,
     BC_OUTFLOW,
     BC_SLIP,
     BC_WALL_ADIABATIC,
@@ -39,9 +40,12 @@ from .kernels import (
     WM_EQUILIBRIUM,
     WM_NONE,
     STAT_FIELDS,
+    WALL_FIELDS,
     make_kernels,
+    vec5d,
     vec16d,
 )
+from .reductions import SumSquares
 
 # SSP-RK3 (Shu & Osher): U^{(s)} = a_s U^n + b_s (U^{(s-1)} + dt L(U^{(s-1)})), stage time c_s
 SSPRK3 = ((0.0, 1.0, 0.0), (0.75, 0.25, 1.0), (1.0 / 3.0, 2.0 / 3.0, 0.5))
@@ -60,9 +64,23 @@ def bc_code(bc, wall_model: str = "none") -> int:
         "farfield": BC_FARFIELD,
         "extrapolate": BC_EXTRAPOLATE,
         "inflow": BC_INFLOW,
+        "inflow_total": BC_INFLOW_TOTAL,
         "outflow": BC_OUTFLOW,
         "dirichlet": BC_DIRICHLET,
     }[bc.type]
+
+
+def inflow_total_state(bc, gas, flow) -> tuple[float, float, tuple]:
+    """(p0, T0, unit flow direction) of an inflow_total boundary, nondimensional. params:
+    p_total = p0/p_ref and T_total = T0/T_ref (default: free-stream totals), direction (default:
+    free-stream direction)."""
+    rho, u, v, w, T = gas.freestream(flow.alpha, flow.beta)
+    q2 = u * u + v * v + w * w
+    T0 = float(bc.params.get("T_total", T + 0.5 * q2 / gas.cp))
+    p0_inf = rho * gas.R * T * (1.0 + 0.5 * q2 / (gas.cp * T)) ** (gas.gamma / (gas.gamma - 1.0))
+    p0 = float(bc.params["p_total"]) * gas.R if "p_total" in bc.params else p0_inf
+    d = np.asarray(bc.params.get("direction", (u, v, w)), dtype=np.float64)
+    return p0, T0, tuple(float(x) for x in d / np.linalg.norm(d))
 
 
 @dataclass
@@ -86,6 +104,8 @@ class _WMFace:
     q: wp.array  # (n_t1, n_t2) heat flux k dT/dn (n into the fluid)
     ut: wp.array  # (n_t1, n_t2) friction velocity (diagnostic)
     warm: bool = False  # tw holds a previous solution -> warm start
+    force: wp.array | None = None  # (n_t1, n_t2) vec3 force on the wall per face (wall_sample scratch)
+    acc: wp.array | None = None  # (n_t1, n_t2) float64 sums of WALL_FIELDS (statistics)
 
 
 @dataclass
@@ -98,15 +118,16 @@ class _Dirichlet:
 class _SubData:
     sub: SubBlock
     W: wp.array
-    U0: wp.array
-    R: wp.array
-    GU: wp.array
-    GT: wp.array
-    th: wp.array
     mut: wp.array
-    F: list
     src: wp.array
     xc_interior: np.ndarray
+    # residual and time-step arrays (Integrator._alloc_rhs)
+    U0: wp.array | None = None
+    R: wp.array | None = None
+    GU: wp.array | None = None
+    GT: wp.array | None = None
+    th: wp.array | None = None
+    F: list | None = None
     bcs: list = field(default_factory=list)
     nodiss: list = field(default_factory=list)  # per axis (lo, hi)
     dirichlet: list = field(default_factory=list)
@@ -140,6 +161,7 @@ class Integrator:
         # statistics
         self.stats_count = 0
         self.stats: dict[int, wp.array] = {}
+        self._sumsq: SumSquares | None = None  # residual norm reduction, built on first use
 
     # ---- setup ----------------------------------------------------------------------------
     def _make_params(self):
@@ -176,6 +198,17 @@ class Integrator:
         P.wm_r = sc(wm.stretching)
         P.wm_iters = wm.iterations
         P.wm_iters_warm = wm.iterations_warm
+        num = cfg.numerics
+        P.flux_type = {"keep_pe": 0, "roe_muscl": 1}[num.flux]
+        a_inf = float(np.sqrt(gas.gamma * gas.R * T))
+        uref = max(float(np.sqrt(u * u + v * v + w * w)), a_inf)
+        ref = (rho, uref, uref, uref, rho * gas.R * T)
+        P.muscl_e = self.prec.vec5(*((num.muscl_eps * r) ** 2 for r in ref))
+        P.limiter = {"van_albada": 0, "none": 1}[num.limiter]
+        P.muscl_kappa = sc(num.muscl_kappa)
+        P.fix_linear = sc(num.entropy_fix_linear)
+        P.steady = 1 if cfg.solver.mode == "rans" else 0
+        P.qcr = sc(0.3 if cfg.solver.mode == "rans" and cfg.rans.turbulence.endswith("qcr2000") else 0.0)
         return P
 
     def _alloc(self, sb: SubBlock) -> _SubData:
@@ -183,22 +216,11 @@ class Integrator:
         pad = sb.padded_shape_cells(ng)
         nc = sb.nc
         z = lambda shape, dt: wp.zeros(shape, dtype=dt, device=dev)  # noqa: E731
-        F = [
-            z((nc[0] + 1, nc[1], nc[2]), prec.vec5),
-            z((nc[0], nc[1] + 1, nc[2]), prec.vec5),
-            z((nc[0], nc[1], nc[2] + 1), prec.vec5),
-        ]
         xc = self.s.metrics[sb.id].xc.numpy().astype(np.float64)
         d = _SubData(
             sub=sb,
             W=z(pad, prec.vec5),
-            U0=z(pad, prec.vec5),
-            R=z(nc, prec.vec5),
-            GU=z(pad, self.K["mat33"]),
-            GT=z(pad, prec.vec3),
-            th=z(pad, prec.scalar),
             mut=z(pad, prec.scalar),
-            F=F,
             src=z((1, 1, 1), prec.vec5),
             xc_interior=xc[ng:-ng, ng:-ng, ng:-ng],
         )
@@ -213,8 +235,11 @@ class Integrator:
                     z(tdims, prec.vec3), z(tdims, prec.scalar), z(tdims, prec.scalar))
             tdims = tuple(pad[a] for a in range(3) if a != ax)
             u_wall = tuple(float(x) for x in bc.params.get("u_wall", (0.0, 0.0, 0.0)))
-            p_exit = float(bc.params.get("p_exit", self.s.gas.R))  # default: free-stream p (rho=T=1)
-            d.bcs.append(_BCLaunch(ax, side, code, float(bc.T_wall or 1.0), u_wall, p_exit, tdims))
+            p_exit = float(bc.params.get("p_ratio", 1.0)) * self.s.gas.R  # default: free-stream p (rho=T=1)
+            t_wall = float(bc.T_wall or 1.0)
+            if code == BC_INFLOW_TOTAL:  # kernel arguments: p_exit = p0, t_wall = T0, u_wall = direction
+                p_exit, t_wall, u_wall = inflow_total_state(bc, self.s.gas, self.s.cfg.flow)
+            d.bcs.append(_BCLaunch(ax, side, code, t_wall, u_wall, p_exit, tdims))
             if bc.type in NO_DISSIPATION_BCS:
                 d.nodiss[ax][side] = 1
             if code == BC_DIRICHLET:
@@ -227,7 +252,28 @@ class Integrator:
                 )
         # apply BCs in a fixed axis order for reproducible edge/corner values
         d.bcs.sort(key=lambda b: (b.axis, b.side))
+        # multigrid coarse levels only need W and mu_t (their operator); allocate the rest on first use
+        if self.s.level == 0:
+            self._alloc_rhs(d)
         return d
+
+    def _alloc_rhs(self, d: _SubData) -> None:
+        """Arrays of the residual and the time step, if not there yet."""
+        if d.R is not None:
+            return
+        prec, nc = self.prec, d.sub.nc
+        pad = d.sub.padded_shape_cells(self.ng)
+        z = lambda shape, dt: wp.zeros(shape, dtype=dt, device=d.sub.device)  # noqa: E731
+        d.U0 = z(pad, prec.vec5)
+        d.R = z(nc, prec.vec5)
+        d.GU = z(pad, self.K["mat33"])
+        d.GT = z(pad, prec.vec3)
+        d.th = z(pad, prec.scalar)
+        d.F = [
+            z((nc[0] + 1, nc[1], nc[2]), prec.vec5),
+            z((nc[0], nc[1] + 1, nc[2]), prec.vec5),
+            z((nc[0], nc[1], nc[2] + 1), prec.vec5),
+        ]
 
     # ---- RHS ------------------------------------------------------------------------------
     def update_primitives(self) -> None:
@@ -266,16 +312,22 @@ class Integrator:
     def rhs(self, t: float, stage: int = 0) -> None:
         K, ng = self.K, self.ng
         update_wm = stage == 0 or self.s.cfg.wall_model.update == "stage"
+        turb = getattr(self.s, "turbulence", None)
         self.update_primitives()
         self.fill_ghosts(t)
+        if turb is not None:
+            turb.fill_ghosts()
         force = self.prec.vec3(*self.force)
         for sid, d in self.data.items():
+            self._alloc_rhs(d)
             m = self.s.metrics[sid]
             dev = d.sub.device
             pad = d.sub.padded_shape_cells(ng)
             wp.launch(K["gradients"], dim=tuple(n - 2 for n in pad),
                       inputs=[d.W, m.Si, m.Sj, m.Sk, m.vol, self.params], outputs=[d.GU, d.GT, d.th], device=dev)
-            if self.params.sgs_model != SGS_NONE:
+            if turb is not None:
+                turb.eddy_viscosity(sid, d)
+            elif self.params.sgs_model != SGS_NONE:
                 wp.launch(K["sgs"], dim=tuple(n - 2 for n in pad), inputs=[d.W, d.GU, m.vol, self.params],
                           outputs=[d.mut], device=dev)
             if update_wm:
@@ -346,6 +398,7 @@ class Integrator:
     def step(self, dt: float, t: float) -> None:
         K, ng, U = self.K, self.ng, self.s.U
         for sid, d in self.data.items():
+            self._alloc_rhs(d)
             wp.copy(d.U0, U[sid])
         for stage, (ca, cb, c) in enumerate(SSPRK3):
             self.rhs(t + c * dt, stage)
@@ -380,6 +433,23 @@ class Integrator:
                       inputs=[self.s.U[sid], dvec, self.prec.scalar(dm), self.ng], device=d.sub.device)
         self.forcing_history.append((t, dm / dt))
 
+    # ---- wall-modeled faces: forces and surface statistics ----------------------------------
+    def _wall_sample(self, accumulate: bool) -> None:
+        """Launch wall_sample on every wall-modeled face (W must hold the current primitives)."""
+        sc = self.prec.scalar
+        p_inf = sc(self.params.w_inf[4])
+        for sid, d in self.data.items():
+            m = self.s.metrics[sid]
+            S = (m.Si, m.Sj, m.Sk)
+            for (ax, side), f in d.wm.items():
+                if f.force is None:
+                    f.force = wp.zeros(f.tw.shape, dtype=self.prec.vec3, device=d.sub.device)
+                if f.acc is None:
+                    f.acc = wp.zeros(f.tw.shape, dtype=vec5d, device=d.sub.device)
+                wp.launch(self.K["wall_sample"], dim=f.tw.shape,
+                          inputs=[d.W, S[ax], ax, side, self.ng, d.sub.nc[ax], f.tw, f.q, p_inf, int(accumulate)],
+                          outputs=[f.force, f.acc], device=d.sub.device)
+
     # ---- statistics ------------------------------------------------------------------------
     def accumulate_stats(self) -> None:
         self.update_primitives()
@@ -388,6 +458,7 @@ class Integrator:
                 self.stats[sid] = wp.zeros(d.sub.nc, dtype=vec16d, device=d.sub.device)
             wp.launch(self.K["stats"], dim=d.sub.nc, inputs=[d.W, d.mut, self.ng, self.params],
                       outputs=[self.stats[sid]], device=d.sub.device)
+        self._wall_sample(accumulate=True)
         self.stats_count += 1
 
     def stats_mean(self, sid: int) -> dict[str, np.ndarray]:
@@ -395,17 +466,32 @@ class Integrator:
         acc = self.stats[sid].numpy() / max(self.stats_count, 1)
         return {k: acc[..., i] for i, k in enumerate(STAT_FIELDS)}
 
+    def wall_sums(self) -> dict[tuple[int, int, int], np.ndarray]:
+        """(sid, axis, side) -> raw float64 sums (n_t1, n_t2, len(WALL_FIELDS)) of the wall samples."""
+        return {(sid, ax, side): f.acc.numpy().reshape(f.acc.shape + (len(WALL_FIELDS),))
+                for sid, d in self.data.items() for (ax, side), f in d.wm.items() if f.acc is not None}
+
+    def set_stats_sums(self, count: int, cell_sums: dict[int, np.ndarray],
+                       wall_sums: dict[tuple[int, int, int], np.ndarray]) -> None:
+        """Restore accumulated (un-normalized) statistics, e.g. from a restart file."""
+        self.stats_count = int(count)
+        self.stats = {sid: wp.array(np.ascontiguousarray(a, dtype=np.float64), dtype=vec16d,
+                                    device=self.data[sid].sub.device) for sid, a in cell_sums.items()}
+        for (sid, ax, side), a in wall_sums.items():
+            d = self.data[sid]
+            d.wm[(ax, side)].acc = wp.array(np.ascontiguousarray(a, dtype=np.float64), dtype=vec5d,
+                                            device=d.sub.device)
+
     def reset_stats(self) -> None:
         self.stats = {}
         self.stats_count = 0
+        for d in self.data.values():
+            for f in d.wm.values():
+                f.acc = None
 
     def residual_norms(self) -> np.ndarray:
         """RMS of dU/dt (= R/V) over all interior cells, per conservative variable."""
-        tot = np.zeros(5)
-        n = 0
-        for sid, d in self.data.items():
-            v = self.s.interior(self.s.metrics[sid].vol.numpy()).astype(np.float64)
-            r = d.R.numpy().astype(np.float64) / v[..., None]
-            tot += (r**2).sum(axis=(0, 1, 2))
-            n += v.size
+        if self._sumsq is None:
+            self._sumsq = SumSquares(self.s, 5)
+        tot, n = self._sumsq({sid: d.R for sid, d in self.data.items()})
         return np.sqrt(tot / max(n, 1))

@@ -211,18 +211,19 @@ def default_solution(gas: GasModel, viscous: bool = True, L: float = 1.0) -> Man
     )
 
 
-def sa_solution(gas: GasModel, L: float = 1.0) -> ManufacturedSolution:
-    """Steady solution with the SA variable (nut = nu_inf (8 + 3 sin...), chi ~ 5..11, so mu_t,
-    production, destruction and diffusion are all active); wall distance d = 0.05 + y + 0.2 z."""
+def sa_solution(gas: GasModel, L: float = 1.0, omega: float = 0.0) -> ManufacturedSolution:
+    """Solution with the SA variable (nut = nu_inf (8 + 3 sin...), chi ~ 5..11, so mu_t,
+    production, destruction and diffusion are all active); wall distance d = 0.05 + y + 0.2 z.
+    Steady, or with ``omega`` every field oscillates in time at about that angular frequency."""
     k = 2.0 * np.pi / L
     nu_inf = float(gas.mu(np.float64(1.0)))
     return ManufacturedSolution(
         gas,
-        rho=TrigField(1.0, [(0.08, (k, 0.5 * k, 0.0), 0.0, 0.3)]),
-        u=TrigField(0.8, [(0.10, (0.5 * k, k, 0.5 * k), 0.0, 0.0)]),
-        v=TrigField(0.1, [(0.08, (k, 0.0, 0.5 * k), 0.0, 0.7)]),
-        w=TrigField(-0.05, [(0.06, (0.5 * k, 0.5 * k, k), 0.0, 1.9)]),
-        T=TrigField(1.0, [(0.06, (0.5 * k, k, 0.0), 0.0, 2.3)]),
-        nut=TrigField(8.0 * nu_inf, [(3.0 * nu_inf, (k, 0.5 * k, 0.5 * k), 0.0, 0.9)]),
+        rho=TrigField(1.0, [(0.08, (k, 0.5 * k, 0.0), omega, 0.3)]),
+        u=TrigField(0.8, [(0.10, (0.5 * k, k, 0.5 * k), 0.8 * omega, 0.0)]),
+        v=TrigField(0.1, [(0.08, (k, 0.0, 0.5 * k), -0.7 * omega, 0.7)]),
+        w=TrigField(-0.05, [(0.06, (0.5 * k, 0.5 * k, k), 0.6 * omega, 1.9)]),
+        T=TrigField(1.0, [(0.06, (0.5 * k, k, 0.0), 0.9 * omega, 2.3)]),
+        nut=TrigField(8.0 * nu_inf, [(3.0 * nu_inf, (k, 0.5 * k, 0.5 * k), -omega, 0.9)]),
         wall_distance=lambda x: 0.05 + x[..., 1] + 0.2 * x[..., 2],
     )

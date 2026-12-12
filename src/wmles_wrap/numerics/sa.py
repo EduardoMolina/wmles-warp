@@ -33,6 +33,10 @@ Corrections (rans.turbulence sa-rc, sa-qcr2000, sa-rc-qcr2000; NASA TMR SA page)
     (k_rotation, refreshed by every residual()); the negative-SA branch (nut < 0) is unchanged.
     QCR2000: in the turbulent stress of the mean-flow viscous flux (kernels.py k_flux, Params.qcr).
 
+With dual time stepping (solver.mode: urans) the residual contains the physical time derivative
+-V [c0 (nut - nut_n) - c1 (nut_n - nut_{n-1})] and the operator c0 V, as in the mean flow; DS_ij/Dt of
+SA-RC keeps its steady form (the time derivative of S_ij is dropped).
+
 Implicit step (after the mean-flow update, same pseudo-time step and line structure): scalar
 backward Euler, (V/dtau + dRes/dnut) dnut = R_nut, with upwind convection, frozen-coefficient
 diffusion (coefficients clipped at 0), and the positive part of the full d(D - P)/dnut (finite
@@ -394,6 +398,11 @@ def sa_kernels(mp: MixedPrecision):
         rc: int,
         ng: int,
         p: Params,
+        nut_n: wp.array3d(dtype=rs),
+        nut_m: wp.array3d(dtype=rs),
+        has_dt: int,
+        ct0: rs,
+        ct1: rs,
         Rn: wp.array3d(dtype=rs),
     ):
         a0, b0, c0 = wp.tid()
@@ -418,7 +427,11 @@ def sa_kernels(mp: MixedPrecision):
         if rc == 1:
             fr = fr1[a0, b0, c0]
         src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], fr, p)
-        Rn[a0, b0, c0] = acc + V * src[0]
+        res = acc + V * src[0]
+        if has_dt == 1:  # physical time derivative (dual time)
+            nn = nut_n[idx[0], idx[1], idx[2]]
+            res = res - V * (ct0 * (nti - nn) - ct1 * (nn - nut_m[idx[0], idx[1], idx[2]]))
+        Rn[a0, b0, c0] = res
 
     # ---- implicit step --------------------------------------------------------------------------
     @wp.kernel(module="unique")
@@ -436,6 +449,7 @@ def sa_kernels(mp: MixedPrecision):
         fr1: wp.array3d(dtype=rs),
         rc: int,
         cfl: rs,
+        ct0: rs,
         ng: int,
         nc: wp.vec3i,
         la: int,
@@ -462,7 +476,7 @@ def sa_kernels(mp: MixedPrecision):
             ssum = ssum + wp.dot(sa, sa)
         mu = visc(Wi[4] / (Wi[0] * p.R), p) + mut[idx[0], idx[1], idx[2]]
         lam = lam + two * mu / Wi[0] * wp.max(four_thirds, p.gamma / p.prandtl) * ssum / V
-        diag = lam / cfl
+        diag = lam / cfl + ct0 * V  # pseudo time plus physical time derivative (0 when steady)
         lo = rs(0.0)
         up = rs(0.0)
         Wi_s = to_s5(Wi)
@@ -611,9 +625,12 @@ class SAModel:
         ng = solver.ng
         rp, sp = self.mp.residual, self.mp.solve
         self.layout = line_layout(solver)
-        self.exact_fn = None  # verification: x (N, 3) -> nut at dirichlet ghosts
-        self.source_fn = None  # verification: x (N, 3) -> nut forcing per unit volume (steady)
-        self._src = {}
+        self.exact_fn = None  # verification: (x (N, 3), t) -> nut at dirichlet ghosts
+        self.source_fn = None  # verification: (x (N, 3), t) -> nut forcing per unit volume
+        self._src = {}  # sid -> (t, V * source)
+        # time levels n and n - 1 (dual time, shift_time_levels)
+        self.nut_n: dict[int, wp.array] = {}
+        self.nut_m: dict[int, wp.array] = {}
         self._sumsq: SumSquares | None = None  # residual norm reduction, built on first use
         self.nut, self.R, self.D, self.L, self.U, self.Pv, self.G, self.Y, self.dn, self.dn2 = ({} for _ in range(10))
         self.C = {}  # off-line coefficients per cell (k_assemble -> k_line)
@@ -632,7 +649,7 @@ class SAModel:
             self.C[sb.id] = wp.zeros(pad, dtype=wp.types.vector(6, sp.scalar), device=dev)
 
     # ---- called from Integrator.rhs ---------------------------------------------------------
-    def fill_ghosts(self) -> None:
+    def fill_ghosts(self, t: float = 0.0) -> None:
         s, ng = self.s, self.s.ng
         s.halo.exchange(self.nut, stages=(0,))
         rs = self.mp.residual.scalar
@@ -648,7 +665,7 @@ class SAModel:
 
                 scatter = halo_kernels(self.mp.residual.scalar)[1]
                 for dr in d.dirichlet:
-                    vals = wp.array(np.asarray(self.exact_fn(dr.xc)).astype(self.mp.residual.np_dtype),
+                    vals = wp.array(np.asarray(self.exact_fn(dr.xc, t)).astype(self.mp.residual.np_dtype),
                                     dtype=rs, device=d.sub.device)
                     wp.launch(scatter, dim=len(dr.xc), inputs=[vals, dr.idx], outputs=[self.nut[sid]],
                               device=d.sub.device)
@@ -666,18 +683,31 @@ class SAModel:
         dw = s.wall_distance().d
         if self.rc:
             self.rotation()
+        rs, (c0, c1), t = self.mp.residual.scalar, s.integrator.bdf, s.integrator.t
         for sid, d in s.integrator.data.items():
             m = s.metrics[sid]
+            nut_n = self.nut_n.get(sid, self.nut[sid])
             wp.launch(self.k_residual, dim=d.sub.nc,
                       inputs=[d.W, d.GU, self.nut[sid], dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid],
-                              int(self.rc), ng, s.integrator.params], outputs=[self.R[sid]], device=d.sub.device)
+                              int(self.rc), ng, s.integrator.params, nut_n, self.nut_m.get(sid, nut_n), int(c0 > 0.0),
+                              rs(c0), rs(c1)], outputs=[self.R[sid]], device=d.sub.device)
             if self.source_fn is not None:
-                if sid not in self._src:
+                if sid not in self._src or self._src[sid][0] != t:
                     xc = d.xc_interior.reshape(-1, 3)
                     v = s.interior(m.vol.numpy()).astype(np.float64)
-                    self._src[sid] = (v * np.asarray(self.source_fn(xc)).reshape(d.sub.nc))
-                self.R[sid] = wp.array((self.R[sid].numpy() + self._src[sid]).astype(self.mp.residual.np_dtype),
+                    self._src[sid] = (t, v * np.asarray(self.source_fn(xc, t)).reshape(d.sub.nc))
+                self.R[sid] = wp.array((self.R[sid].numpy() + self._src[sid][1]).astype(self.mp.residual.np_dtype),
                                        dtype=self.mp.residual.scalar, device=d.sub.device)
+
+    def shift_time_levels(self) -> None:
+        """Dual time, at the start of a physical step: level n - 1 := n, n := the current nut."""
+        for sid, a in self.nut.items():
+            if sid not in self.nut_n:
+                self.nut_n[sid] = wp.zeros_like(a)
+            if sid not in self.nut_m:
+                self.nut_m[sid] = wp.zeros_like(a)
+            self.nut_n[sid], self.nut_m[sid] = self.nut_m[sid], self.nut_n[sid]
+            wp.copy(self.nut_n[sid], a)
 
     def rotation(self) -> None:
         """SA-RC f_r1 at the state of the last Integrator.rhs (W, GU current)."""
@@ -710,7 +740,7 @@ class SAModel:
             L, m = self.layout[sid], s.metrics[sid]
             wp.launch(self.k_assemble, dim=d.sub.nc,
                       inputs=[d.W, d.GU, self.nut[sid], d.mut, dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid],
-                              int(self.rc), rs(cfl), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, P],
+                              int(self.rc), rs(cfl), rs(s.integrator.bdf[0]), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, P],
                       outputs=[self.D[sid], self.L[sid], self.U[sid], self.C[sid]], device=d.sub.device)
             self.dn[sid].zero_()
             self.dn2[sid].zero_()
@@ -769,22 +799,26 @@ class SAModel:
                       device=d.sub.device)
 
     # ---- parent-block layout (restart, output) --------------------------------------------------
-    def parent_nut(self) -> list[np.ndarray]:
+    def parent_nut(self, arrays: dict[int, wp.array] | None = None) -> list[np.ndarray]:
+        """Interior nut (or another padded scalar field per sub-block) per parent block."""
         s = self.s
+        arrays = self.nut if arrays is None else arrays
         out = [np.zeros(tuple(n - 1 for n in x.shape[:3])) for x in s.parent_blocks]
         for sb in s.subs:
             lo, hi = sb.lo, sb.hi
-            out[sb.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = s.interior(self.nut[sb.id].numpy())
+            out[sb.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = s.interior(arrays[sb.id].numpy())
         return out
 
-    def load_parent_nut(self, arrays: list[np.ndarray]) -> None:
+    def load_parent_nut(self, arrays: list[np.ndarray], into: dict[int, wp.array] | None = None) -> None:
+        """Set nut (or ``into``, a time level) from per-parent-block interior arrays."""
+        into = self.nut if into is None else into
         s, g = self.s, self.s.ng
         for sb in s.subs:
             a = np.full(sb.padded_shape_cells(g), self.nut_inf)
             lo, hi = sb.lo, sb.hi
             a[g:-g, g:-g, g:-g] = arrays[sb.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
-            self.nut[sb.id] = wp.array(a.astype(self.mp.residual.np_dtype), dtype=self.mp.residual.scalar,
-                                       device=sb.device)
+            into[sb.id] = wp.array(a.astype(self.mp.residual.np_dtype), dtype=self.mp.residual.scalar,
+                                   device=sb.device)
 
 
 def solver_mixed(solver) -> MixedPrecision:

@@ -110,7 +110,7 @@ def make_kernels(prec: Precision):
         limiter: int  # roe_muscl: 0 van Albada (kappa = 0 average, limited), 1 none (unlimited kappa-scheme)
         muscl_kappa: scalar  # unlimited kappa-scheme: 1/3 third-order upwind-biased (CFL3D), 0 Fromm, -1 upwind
         fix_linear: scalar  # Harten entropy fix on the entropy/shear waves (fraction of a), Roe-MUSCL
-        steady: int  # 1: steady solver (solver.mode rans): smooth far-field inflow/outflow switch
+        steady: int  # 1: implicit solver (solver.mode rans, urans): smooth far-field inflow/outflow switch
         qcr: scalar  # C_cr1 of the quadratic constitutive relation (SA-QCR2000: 0.3; 0: Boussinesq)
 
     # ---- thermodynamics -----------------------------------------------------------------
@@ -344,7 +344,7 @@ def make_kernels(prec: Precision):
             s = ref[4] / wp.pow(ref[0], p.gamma)
             ut_ref = u_ref - un_ref * nrm
             if p.steady == 1:
-                # steady solver: blend inflow/outflow smoothly in u_n (the switch at u_n = 0, e.g. on a
+                # implicit solver: blend inflow/outflow smoothly in u_n (the switch at u_n = 0, e.g. on a
                 # far field parallel to the flow, makes the residual non-smooth and stalls the
                 # implicit iteration)
                 wgt = half * (one + wp.tanh(un_b / (smooth_bc * a_b)))
@@ -862,8 +862,17 @@ def make_kernels(prec: Precision):
         has_src: int,
         force: vec3,
         ng: int,
+        U: wp.array3d(dtype=vec5),
+        Un: wp.array3d(dtype=vec5),
+        Um: wp.array3d(dtype=vec5),
+        has_dt: int,
+        ct0: scalar,
+        ct1: scalar,
         R: wp.array3d(dtype=vec5),
     ):
+        """R = V dU/dt of the spatial terms. With has_dt (dual time, solver.mode urans) minus the
+        physical time derivative V [ct0 (U - Un) - ct1 (Un - Um)], Un and Um the last two time levels
+        (increments: no cancellation of large numbers in the BDF2 combination)."""
         a, b, c = wp.tid()
         res = -(Fi[a + 1, b, c] - Fi[a, b, c] + Fj[a, b + 1, c] - Fj[a, b, c] + Fk[a, b, c + 1] - Fk[a, b, c])
         V = vol[a + ng, b + ng, c + ng]
@@ -872,6 +881,9 @@ def make_kernels(prec: Precision):
         Wc = W[a + ng, b + ng, c + ng]
         rv = Wc[0] * V
         res = res + vec5(zero, rv * force[0], rv * force[1], rv * force[2], rv * wp.dot(velocity(Wc), force))
+        if has_dt == 1:
+            un = Un[a + ng, b + ng, c + ng]
+            res = res - V * (ct0 * (U[a + ng, b + ng, c + ng] - un) - ct1 * (un - Um[a + ng, b + ng, c + ng]))
         R[a, b, c] = res
 
     @wp.kernel(module="unique")

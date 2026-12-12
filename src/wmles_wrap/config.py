@@ -194,7 +194,9 @@ class ParallelCfg:
 
 @dataclass
 class SolverCfg:
-    mode: str = "les"  # les: explicit SSP-RK3 | rans: steady, implicit pseudo-time (docs/plan_rans.md)
+    # les: explicit SSP-RK3 | rans: steady, implicit pseudo-time | urans: time-accurate, implicit
+    # dual-time stepping with the physical step run.dt (docs/plan_rans.md)
+    mode: str = "les"
 
 
 @dataclass
@@ -239,12 +241,30 @@ class ForceConvergenceCfg:
     every: int = 1  # force sample interval (iterations); every sample is a row of forces.dat
 
 
+@dataclass
+class DualTimeCfg:
+    """Physical time stepping of solver.mode: urans (ImplicitSolver.step). Every step of size run.dt
+    solves the BDF equations with pseudo-time subiterations (rans.linear_solver, rans.cfl_*; the CFL
+    ramp restarts every step)."""
+
+    scheme: str = "bdf2"  # bdf2 (variable step, BDF1 start-up) | bdf1
+    # a step ends when the unsteady residual (mean flow, and nu tilde with SA) has dropped by
+    # ``tolerance`` since its first subiteration, or is below ``absolute_tolerance`` (rms of dQ/dt
+    # in free-stream units: flows that are already steady), or after max_subiterations. The defaults
+    # keep the iteration error a few percent of the BDF2 error (verification/vortex.py; a drop of
+    # 1e-2 does not, and at small steps the first residual is so small that min_subiterations counts)
+    tolerance: float = 1.0e-3
+    absolute_tolerance: float = 1.0e-10
+    min_subiterations: int = 3
+    max_subiterations: int = 20
+
+
 SA_TURBULENCE = ("sa", "sa-rc", "sa-qcr2000", "sa-rc-qcr2000")
 
 
 @dataclass
 class RansCfg:
-    """Steady implicit solver (solver.mode: rans). The residual precision is numerics.precision."""
+    """Implicit solver (solver.mode: rans and urans). The residual precision is numerics.precision."""
 
     # none: laminar | sa: negative Spalart-Allmaras (numerics/sa.py), with the TMR corrections
     # -rc (Spalart-Shur rotation/curvature, f_r1 on the production) and/or -qcr2000 (quadratic
@@ -296,6 +316,7 @@ class RansCfg:
     krylov_stall: float = 0.99  # a cycle with less drop takes the preconditioner (defect-correction) step
     multigrid: MultigridCfg = field(default_factory=MultigridCfg)
     force_convergence: ForceConvergenceCfg = field(default_factory=ForceConvergenceCfg)
+    dual_time: DualTimeCfg = field(default_factory=DualTimeCfg)  # solver.mode: urans
 
 
 # force monitor columns (Solver.force_coefficients, forces.dat)
@@ -323,7 +344,7 @@ def volume_fields(cfg: "CaseConfig") -> list[str]:
     if cfg.output.fields is not None:
         return list(cfg.output.fields)
     base = ["rho", "u", "v", "w", "p", "T", "mach"]
-    return base + ["mut"] if cfg.solver.mode == "rans" and cfg.rans.turbulence != "none" else base
+    return base + ["mut"] if cfg.implicit and cfg.rans.turbulence != "none" else base
 
 
 @dataclass
@@ -344,6 +365,11 @@ class CaseConfig:
     solver: SolverCfg = field(default_factory=SolverCfg)
     rans: RansCfg = field(default_factory=RansCfg)
     case_dir: Path = field(default_factory=Path.cwd)
+
+    @property
+    def implicit(self) -> bool:
+        """The implicit solver runs the case: steady (rans) or dual-time (urans)."""
+        return self.solver.mode in ("rans", "urans")
 
     # ---- derived nondimensional constants -------------------------------------------
     @property
@@ -490,7 +516,7 @@ def _validate(cfg: CaseConfig) -> None:
     for i, p in enumerate(cfg.periodic):
         if len(p.translation) != 3:
             raise ConfigError(f"periodic[{i}].translation must have 3 components")
-    choice(cfg.solver.mode, ("les", "rans"), "solver.mode")
+    choice(cfg.solver.mode, ("les", "rans", "urans"), "solver.mode")
     choice(cfg.rans.turbulence, ("none",) + SA_TURBULENCE, "rans.turbulence")
     if cfg.rans.nut_inf_ratio < 0:
         raise ConfigError("rans.nut_inf_ratio must be >= 0")
@@ -531,11 +557,19 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("rans.multigrid: need levels >= 0 and min_cells >= 1")
     if not 0 < cfg.rans.relax_limit < 1:
         raise ConfigError("rans.relax_limit must be in (0, 1)")
-    if cfg.rans.turbulence != "none" and cfg.solver.mode != "rans":
-        raise ConfigError("rans.turbulence needs solver.mode: rans")
+    if cfg.rans.turbulence != "none" and not cfg.implicit:
+        raise ConfigError("rans.turbulence needs solver.mode: rans or urans")
+    dual = cfg.rans.dual_time
+    choice(dual.scheme, ("bdf1", "bdf2"), "rans.dual_time.scheme")
+    if not 0 < dual.tolerance < 1 or dual.absolute_tolerance < 0:
+        raise ConfigError("rans.dual_time: need 0 < tolerance < 1 and absolute_tolerance >= 0")
+    if not 1 <= dual.min_subiterations <= dual.max_subiterations:
+        raise ConfigError("rans.dual_time: need 1 <= min_subiterations <= max_subiterations")
+    if cfg.solver.mode == "urans" and (cfg.run.dt is None or cfg.run.dt <= 0):
+        raise ConfigError("solver.mode: urans needs a physical time step run.dt > 0")
     fc = cfg.rans.force_convergence
     if fc.criteria and cfg.solver.mode != "rans":
-        raise ConfigError("rans.force_convergence needs solver.mode: rans")
+        raise ConfigError("rans.force_convergence needs solver.mode: rans (steady)")
     if fc.every < 1:
         raise ConfigError("rans.force_convergence.every must be >= 1")
     for i, c in enumerate(fc.criteria):
@@ -544,13 +578,14 @@ def _validate(cfg: CaseConfig) -> None:
             raise ConfigError(f"rans.force_convergence.criteria[{i}]: need tolerance > 0 and window >= 1")
         if c.field.startswith("C") and cfg.flow.ref_area is None:
             raise ConfigError(f"rans.force_convergence.criteria[{i}]: coefficient {c.field} needs flow.ref_area")
-    if cfg.solver.mode == "rans":
+    if cfg.implicit:
+        mode = f"solver.mode: {cfg.solver.mode}"
         if cfg.sgs.model != "none":
-            raise ConfigError("solver.mode: rans needs sgs.model: none")
+            raise ConfigError(f"{mode} needs sgs.model: none")
         if cfg.wall_model.type != "none":
-            raise ConfigError("solver.mode: rans needs wall_model.type: none (wall_modeled faces are no-slip walls)")
+            raise ConfigError(f"{mode} needs wall_model.type: none (wall_modeled faces are no-slip walls)")
         if cfg.forcing.type == "constant_mass_flux":
-            raise ConfigError("solver.mode: rans does not support forcing.type: constant_mass_flux")
+            raise ConfigError(f"{mode} does not support forcing.type: constant_mass_flux")
     if cfg.flow.ref_area is not None and cfg.flow.ref_area <= 0:
         raise ConfigError("flow.ref_area must be positive")
     choice(cfg.flow.lift_axis, ("y", "z"), "flow.lift_axis")

@@ -23,6 +23,7 @@ Galerkin coarse operator P^T (V/dtau) P is the sum of the children's V/dtau. The
 V/dtau (from its spectral radius at the same CFL) is about half of that (faces 4x, volume 8x), so
 the coarse correction would overshoot smooth errors by up to 2x where V/dtau dominates (low CFL)
 and the cycle stagnates (two-block box, CFL 10: 6.6e-3 after 4 V-cycles); it is replaced by the sum.
+With dual time the mass term also holds c0 V (``dts`` = V/dtau + c0 V), summed the same way.
 
 The vectors (residuals, corrections) are padded vec5 arrays per sub-block in the solve precision, as
 the implicit solver's ``rhs`` and ``dq``; only their interior cells are read and written, and the
@@ -165,7 +166,8 @@ class Transfer:
                       outputs=[c.U[sb.id], I.data[sb.id].mut], device=sb.device)
         I.exact_fn = f.integrator.exact_fn  # dirichlet ghosts (verification)
         I.update_primitives()
-        I.fill_ghosts(0.0)
+        I.t = f.integrator.t
+        I.fill_ghosts(I.t)
         mut = {sid: d.mut for sid, d in I.data.items()}
         c.halo.exchange(mut, stages=(0,))
         for d in I.data.values():
@@ -201,9 +203,10 @@ class Multigrid:
         """Coarse states and operators at ``cfl`` from the fine U and the mu_t of the last
         ``Integrator.rhs``, finest first. The fine operator is the caller's (``assemble``); the
         coarse right-hand sides are set by the cycle."""
+        c0 = self.operators[0].I.bdf[0]  # physical time derivative (dual time)
         for tr, fine, op in zip(self.transfers, self.operators[:-1], self.operators[1:]):
             tr.restrict_state()
-            op.assemble_operator(cfl)
+            op.assemble_operator(cfl, c0)
             tr.galerkin_dts(fine, op)
 
     def residual(self, op) -> None:

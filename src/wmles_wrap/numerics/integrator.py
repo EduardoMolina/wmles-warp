@@ -122,7 +122,8 @@ class _SubData:
     src: wp.array
     xc_interior: np.ndarray
     # residual and time-step arrays (Integrator._alloc_rhs)
-    U0: wp.array | None = None
+    U0: wp.array | None = None  # state at the start of the step (RK3; dual time: level n)
+    U1: wp.array | None = None  # level n - 1 (dual time only)
     R: wp.array | None = None
     GU: wp.array | None = None
     GT: wp.array | None = None
@@ -144,6 +145,12 @@ class Integrator:
         self.params = self._make_params()
         self.source_fn: Callable | None = None  # (xc (N,3), t) -> (N,5) conservative source
         self.exact_fn: Callable | None = None  # (xc (N,3), t) -> (N,5) primitives (dirichlet)
+        self.t = 0.0  # time of the last residual (boundary conditions, sources)
+        # physical time derivative in the residual (dual time, solver.mode urans):
+        # V [c0 (U - U0) - c1 (U0 - U1)]; (0, 0): none. dt_prev: last physical step (None: no level
+        # n - 1 yet, the next step is BDF1)
+        self.bdf = (0.0, 0.0)
+        self.dt_prev: float | None = None
         self.force = np.zeros(3)
         if cfg.forcing.type == "body_force":
             self.force = np.asarray(cfg.forcing.value, dtype=np.float64)
@@ -207,8 +214,8 @@ class Integrator:
         P.limiter = {"van_albada": 0, "none": 1}[num.limiter]
         P.muscl_kappa = sc(num.muscl_kappa)
         P.fix_linear = sc(num.entropy_fix_linear)
-        P.steady = 1 if cfg.solver.mode == "rans" else 0
-        P.qcr = sc(0.3 if cfg.solver.mode == "rans" and cfg.rans.turbulence.endswith("qcr2000") else 0.0)
+        P.steady = 1 if cfg.implicit else 0
+        P.qcr = sc(0.3 if cfg.implicit and cfg.rans.turbulence.endswith("qcr2000") else 0.0)
         return P
 
     def _alloc(self, sb: SubBlock) -> _SubData:
@@ -313,10 +320,11 @@ class Integrator:
         K, ng = self.K, self.ng
         update_wm = stage == 0 or self.s.cfg.wall_model.update == "stage"
         turb = getattr(self.s, "turbulence", None)
+        self.t = t
         self.update_primitives()
         self.fill_ghosts(t)
         if turb is not None:
-            turb.fill_ghosts()
+            turb.fill_ghosts(t)
         force = self.prec.vec3(*self.force)
         for sid, d in self.data.items():
             self._alloc_rhs(d)
@@ -352,7 +360,9 @@ class Integrator:
                 d.src = wp.array(srcv.astype(self.prec.np_dtype), dtype=self.prec.vec5, device=dev)
                 has_src = 1
             wp.launch(K["residual"], dim=d.sub.nc,
-                      inputs=[d.F[0], d.F[1], d.F[2], d.W, m.vol, d.src, has_src, force, ng], outputs=[d.R],
+                      inputs=[d.F[0], d.F[1], d.F[2], d.W, m.vol, d.src, has_src, force, ng, self.s.U[sid], d.U0,
+                              d.U0 if d.U1 is None else d.U1, int(self.bdf[0] > 0.0),
+                              self.prec.scalar(self.bdf[0]), self.prec.scalar(self.bdf[1])], outputs=[d.R],
                       device=dev)
 
     def _dummy(self, dev):
@@ -407,6 +417,15 @@ class Integrator:
                           inputs=[U[sid], d.U0, d.R, self.s.metrics[sid].vol, self.prec.scalar(ca),
                                   self.prec.scalar(cb), self.prec.scalar(dt), ng],
                           device=d.sub.device)
+
+    def shift_time_levels(self) -> None:
+        """Dual time, at the start of a physical step: level n - 1 := n, n := the current state."""
+        for sid, d in self.data.items():
+            self._alloc_rhs(d)
+            if d.U1 is None:
+                d.U1 = wp.zeros_like(d.U0)
+            d.U0, d.U1 = d.U1, d.U0
+            wp.copy(d.U0, self.s.U[sid])
 
     # ---- forcing ---------------------------------------------------------------------------
     def bulk_momentum(self) -> float:

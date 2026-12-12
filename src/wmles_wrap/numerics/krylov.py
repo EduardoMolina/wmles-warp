@@ -17,7 +17,8 @@ the linear residual.
   residual by less than ``rans.krylov_stall`` (GMRES(m) stagnation), the plain preconditioner
   step (one defect-correction step) is taken instead.
 - **Matrix-vector product** (``rans.krylov_matvec``):
-  - ``jfnk``: Jacobian-free, J z = V/dtau z - (F(X + eps z) - F(X)) / eps with the full residuals
+  - ``jfnk``: Jacobian-free, J z = V/dtau z - (F(X + eps z) - F(X)) / eps (with dual time, F
+    contains the physical time derivative) with the full residuals
     (second-order MUSCL, boundary conditions, eddy viscosity, SA) in the residual precision. eps
     makes the largest change of a variable, relative to its scale, equal to ``rans.fd_epsilon``.
     This removes the operator mismatch that limits plain defect correction: the outer iteration
@@ -139,22 +140,25 @@ def krylov_kernels(mp: MixedPrecision):
 
     @wp.kernel(module="unique")
     def k_jfnk(z: wp.array3d(dtype=v5), dts: wp.array3d(dtype=s), R: wp.array3d(dtype=rv5),
-               R0: wp.array3d(dtype=rv5), inv_eps: rs, ng: int, w: wp.array3d(dtype=v5)):
-        """w = V/dtau z - (R(X + eps z) - R(X)) / eps (R is in interior-cell indexing)."""
+               R0: wp.array3d(dtype=rv5), inv_eps: rs, vol: wp.array3d(dtype=rs), ct: s, ng: int,
+               w: wp.array3d(dtype=v5)):
+        """w = V/dtau z - (R(X + eps z) - R(X)) / eps (R is in interior-cell indexing). dts = V/dtau +
+        ct V; the physical time derivative ct V z is already in the difference of R."""
         a0, b0, c0 = wp.tid()
         i, j, k = a0 + ng, b0 + ng, c0 + ng
         dr = (R[a0, b0, c0] - R0[a0, b0, c0]) * inv_eps
         zz = z[i, j, k]
-        dt = dts[i, j, k]
+        dt = dts[i, j, k] - ct * s(vol[i, j, k])
         w[i, j, k] = v5(dt * zz[0] - s(dr[0]), dt * zz[1] - s(dr[1]), dt * zz[2] - s(dr[2]),
                         dt * zz[3] - s(dr[3]), dt * zz[4] - s(dr[4]))
 
     @wp.kernel(module="unique")
     def k_jfnk_t(z: wp.array3d(dtype=s), dts: wp.array3d(dtype=s), R: wp.array3d(dtype=rs), R0: wp.array3d(dtype=rs),
-                 inv_eps: rs, ng: int, w: wp.array3d(dtype=s)):
+                 inv_eps: rs, vol: wp.array3d(dtype=rs), ct: s, ng: int, w: wp.array3d(dtype=s)):
         a0, b0, c0 = wp.tid()
         i, j, k = a0 + ng, b0 + ng, c0 + ng
-        w[i, j, k] = dts[i, j, k] * z[i, j, k] - s((R[a0, b0, c0] - R0[a0, b0, c0]) * inv_eps)
+        dt = dts[i, j, k] - ct * s(vol[i, j, k])
+        w[i, j, k] = dt * z[i, j, k] - s((R[a0, b0, c0] - R0[a0, b0, c0]) * inv_eps)
 
     @wp.kernel(module="unique")
     def k_inv(x: wp.array3d(dtype=s), ng: int, out: wp.array3d(dtype=s)):
@@ -325,6 +329,7 @@ class FGMRES:
             return
         eps = imp.cfg.fd_epsilon / zmax
         rs = imp.mp.residual.scalar
+        ct = imp.mp.solve.scalar(imp.I.bdf[0])
         for sid, d in imp.I.data.items():
             w = self.ws[sid]
             wp.launch(self.K["perturb"], dim=d.sub.nc, inputs=[w["U0"], w["Z"][j], rs(eps), ng], outputs=[s.U[sid]],
@@ -332,16 +337,17 @@ class FGMRES:
             if self.coupled:
                 wp.launch(self.K["perturb_t"], dim=d.sub.nc, inputs=[w["n0"], w["Zt"][j], rs(eps), ng],
                           outputs=[self.turb.nut[sid]], device=d.sub.device)
-        imp.I.rhs(0.0, 0)
+        imp.I.rhs(imp.time, 0)
         if self.coupled:
             self.turb.residual()
         for sid, d in imp.I.data.items():
-            w, L = self.ws[sid], imp.lines[sid]
-            wp.launch(self.K["jfnk"], dim=d.sub.nc, inputs=[w["Z"][j], L.dts, d.R, w["R0"], rs(1.0 / eps), ng],
+            w, L, vol = self.ws[sid], imp.lines[sid], s.metrics[sid].vol
+            wp.launch(self.K["jfnk"], dim=d.sub.nc,
+                      inputs=[w["Z"][j], L.dts, d.R, w["R0"], rs(1.0 / eps), vol, ct, ng],
                       outputs=[w["w"]], device=d.sub.device)
             if self.coupled:
                 wp.launch(self.K["jfnk_t"], dim=d.sub.nc,
-                          inputs=[w["Zt"][j], L.dts, self.turb.R[sid], w["Rt0"], rs(1.0 / eps), ng],
+                          inputs=[w["Zt"][j], L.dts, self.turb.R[sid], w["Rt0"], rs(1.0 / eps), vol, ct, ng],
                           outputs=[w["wt"]], device=d.sub.device)
 
     # ---- solve -------------------------------------------------------------------------------

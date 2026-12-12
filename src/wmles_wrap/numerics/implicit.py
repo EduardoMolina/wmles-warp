@@ -49,6 +49,15 @@ The CFL follows switched evolution relaxation (SER), rounded to 4 significant di
 round-off of the global norm (summation order) cannot make runs partitioning-dependent. A linear
 solve that returns a non-finite correction is redone at a tenth of the CFL (up to three times);
 that CFL then caps the ramp and doubles every iteration, so the state never sees the NaN.
+
+Dual time stepping (solver.mode: urans, ``ImplicitSolver.step``): every physical step solves
+
+    R*(Q) = R(Q, t_{n+1}) - V [c0 (Q - Q_n) - c1 (Q_n - Q_{n-1})] = 0
+
+(BDF2 with variable steps, BDF1 for the first one: ``bdf_coefficients``) with the same iteration,
+from Q = Q_n. The residual kernels subtract the physical time derivative, so norms, right-hand sides
+and Jacobian-free products contain it; the operators add c0 V to V / dtau on the diagonal (``dts``
+holds the sum), fully implicit, so dtau needs no limit relative to the physical step.
 """
 
 # NOTE: no "from __future__ import annotations": Warp must resolve closure types in kernel signatures.
@@ -72,6 +81,15 @@ from .mixed import block_kernels, mixed_kernels
 from .reductions import max_diff
 
 log = logging.getLogger("wmles_wrap")
+
+
+def bdf_coefficients(scheme: str, dt: float, dt_prev: float | None) -> tuple[float, float]:
+    """(c0, c1) of dQ/dt = c0 (Q_{n+1} - Q_n) - c1 (Q_n - Q_{n-1}) at t_{n+1}: BDF2 for the steps
+    dt_prev, dt, or BDF1 (also without a previous step)."""
+    if scheme == "bdf1" or dt_prev is None:
+        return 1.0 / dt, 0.0
+    w = dt / dt_prev
+    return (1.0 + 2.0 * w) / ((1.0 + w) * dt), w * w / ((1.0 + w) * dt)
 
 
 @kernel_factory
@@ -422,6 +440,7 @@ def implicit_kernels(mp: MixedPrecision):
         Sk: wp.array3d(dtype=rv3),
         vol: wp.array3d(dtype=rs),
         cfl: s,
+        ct0: s,
         ng: int,
         nc: wp.vec3i,
         la: int,
@@ -450,7 +469,8 @@ def implicit_kernels(mp: MixedPrecision):
         if p.viscous == 1:
             mu = visc(Wi[4] / (Wi[0] * s(p.R)), p) + s(mut[idx[0], idx[1], idx[2]])
             lam = lam + two * mu / Wi[0] * wp.max(four_thirds, g / s(p.prandtl)) * ssum / Vi
-        dsc = lam / cfl
+        # plus the physical time derivative ct0 V (dual time; 0 when steady)
+        dsc = lam / cfl + ct0 * Vi
         Dm = m55()
         lo_b = m55()
         up_b = m55()
@@ -837,11 +857,14 @@ class _Lines:
     rhs: wp.array
     dq: wp.array
     dq2: wp.array
-    dts: wp.array  # V / dtau per cell
+    dts: wp.array  # V / dtau + c0 V per cell (c0: physical time derivative, 0 when steady)
 
 
 class ImplicitSolver:
-    """Outer pseudo-time iterations for ``solver.mode: rans`` (see module docstring)."""
+    """Outer pseudo-time iterations for ``solver.mode: rans`` and the physical steps of ``urans``
+    (see module docstring)."""
+
+    STEP_COLUMNS = ("step", "time", "dt", "subiterations", "res_first", "res_last", "drop", "nut_drop", "linear")
 
     def __init__(self, solver, krylov: bool = True):
         """``krylov``: build the FGMRES workspace if rans.linear_solver asks for it (False for the
@@ -863,6 +886,9 @@ class ImplicitSolver:
             1.0 if self.jacobian == "roe" else 0.0, self.cfg.implicit_dissipation, self.cfg.jacobian_entropy_fix,
             self.cfg.jacobian_entropy_fix_linear)
         self.iteration = 0
+        self.time = 0.0  # time of the residual (dual time: the new level)
+        # dual time, one row per physical step (STEP_COLUMNS)
+        self.steps: list[tuple] = []
         self.last_sweeps = 0
         self.factored = False  # Dinv, G match the assembled D, Lo, Up (reset by every change of D)
         self.res0 = None
@@ -931,16 +957,18 @@ class ImplicitSolver:
         self.last_sweeps = sweeps
         return n
 
-    def assemble_operator(self, cfl: float) -> None:
-        """The blocks D, Lo, Up and V/dtau from the current W and mu_t (with ghosts); zeroes the
+    def assemble_operator(self, cfl: float, c0: float | None = None) -> None:
+        """The blocks D, Lo, Up and dts = V/dtau + c0 V (c0 of the integrator's physical time
+        derivative unless given: coarse multigrid levels) from the current W and mu_t (with ghosts); zeroes the
         correction and leaves the right-hand side alone."""
         s, ng, P = self.s, self.s.ng, self.I.params
         sc = self.mp.solve.scalar
+        c0 = self.I.bdf[0] if c0 is None else c0
         for sid, d in self.I.data.items():
             L, m, dev = self.lines[sid], s.metrics[sid], d.sub.device
             wp.launch(self.k_assemble, dim=d.sub.nc,
-                      inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, sc(cfl), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, P,
-                              self.jc],
+                      inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, sc(cfl), sc(c0), ng, wp.vec3i(*d.sub.nc), L.la,
+                              L.fcode, P, self.jc],
                       outputs=[L.D, L.Lo, L.Up, L.dts], device=dev)
             L.dq.zero_()
             L.dq2.zero_()
@@ -1042,7 +1070,14 @@ class ImplicitSolver:
     def iterate(self) -> float:
         """Residual, CFL, assembly, line relaxation and update. Returns the residual norm of the
         state before the update."""
-        self.I.rhs(0.0, 0)
+        res, per, rt = self.evaluate()
+        self.correct(res, per, rt)
+        return res
+
+    def evaluate(self) -> tuple[float, np.ndarray, float]:
+        """Residuals of the current state at ``time`` and their norms (combined mean flow, per
+        variable, nu tilde); the first ones after a reset become the references res0, res0_turb."""
+        self.I.rhs(self.time, 0)
         res, per = self.residual_norm()
         rt = 0.0
         if self.turb is not None:
@@ -1052,6 +1087,10 @@ class ImplicitSolver:
                 self.res0_turb = rt if rt > 0 else 1.0
         if self.res0 is None:
             self.res0 = res if res > 0 else 1.0
+        return res, per, rt
+
+    def correct(self, res: float, per: np.ndarray, rt: float) -> None:
+        """One pseudo-time correction from the residuals of the last ``evaluate``."""
         cfl = min(self.cfl(res), self.cfl_cap)
         coupled = self.krylov is not None and self.krylov.coupled
         for attempt in range(self.MAX_RETRIES + 1):
@@ -1086,7 +1125,38 @@ class ImplicitSolver:
                 self.cfl_cap = math.inf
         self.iteration += 1
         self.history.append((self.iteration, cfl, res, per, rt, self.last_linear))
-        return res
+
+    # ---- dual time -----------------------------------------------------------------------------
+    def step(self, dt: float, t: float) -> tuple:
+        """One physical step from t to t + dt (module docstring): subiterations until the unsteady
+        residual has dropped by rans.dual_time.tolerance. It ends with a residual evaluation, so the
+        reported drop, the primitives and mu_t are those of the final state. Returns the row of
+        STEP_COLUMNS added to ``steps`` (its step number is the solver's, after this step)."""
+        c, I = self.cfg.dual_time, self.I
+        I.shift_time_levels()
+        if self.turb is not None:
+            self.turb.shift_time_levels()
+        I.bdf = bdf_coefficients(c.scheme, dt, I.dt_prev)
+        self.time = t + dt
+        self.res0 = self.res0_turb = None
+        self.history = []  # of this step only
+        n = linear = 0
+        while True:
+            res, per, rt = self.evaluate()
+            if not (math.isfinite(res) and math.isfinite(rt)):
+                raise FloatingPointError(f"residual is {res} (nut {rt}) at t = {self.time:.6g}, subiteration {n}")
+            steady = res <= c.absolute_tolerance and rt <= c.absolute_tolerance
+            done = res <= c.tolerance * self.res0 and (self.turb is None or rt <= c.tolerance * self.res0_turb)
+            if steady or (done and n >= c.min_subiterations) or n >= c.max_subiterations:
+                break
+            self.correct(res, per, rt)
+            n += 1
+            linear += self.last_linear
+        I.dt_prev = dt
+        row = (self.s.step + 1, self.time, dt, n, self.res0, res, res / self.res0,
+               rt / self.res0_turb if self.turb is not None else 0.0, linear)
+        self.steps.append(row)
+        return row
 
     def converged(self) -> bool:
         h = self.history[-1]

@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
-from .config import FACE_NAMES, CaseConfig, volume_fields
+from .config import FACE_NAMES, FORCE_COLUMNS, CaseConfig, volume_fields
 from .grid.block import SubBlock
 from .grid.coarsen import alignment, coarsen_grid, coarsen_subs, coarsening_plan
 from .grid.connectivity import (
@@ -122,14 +122,14 @@ class Solver:
             self.peer = enable_peer_access(self.devices)
             nparts = resolve_partitions(cfg.parallel.partitions, self.devices)
             self.line_axes: list[int] | None = None  # per parent block, with parallel.keep_lines
-            if cfg.parallel.keep_lines or cfg.solver.mode == "rans":
+            if cfg.parallel.keep_lines or cfg.implicit:
                 assign_boundary_conditions(parents, self.interfaces, cfg.boundaries, self.grid.labels)
                 walls = {(p.id, f) for p in parents for f, bc in p.face_bc.items() if bc.type in WALL_BC_TYPES}
                 self.line_axes = line_axes(self.parent_blocks, walls)
             mg = cfg.rans.multigrid
-            # coarsening factors of the levels below this one (rans only)
+            # coarsening factors of the levels below this one (implicit modes only)
             self.mg_plan = (coarsening_plan(self.parent_blocks, mg.levels, max(mg.min_cells, self.ng))
-                            if cfg.solver.mode == "rans" and mg.levels > 0 else [])
+                            if cfg.implicit and mg.levels > 0 else [])
             if 0 < len(self.mg_plan) < mg.levels:
                 log.warning("rans.multigrid.levels = %d: the grid allows only %d coarse levels",
                             mg.levels, len(self.mg_plan))
@@ -156,11 +156,15 @@ class Solver:
         self.U = {s.id: self._alloc_state(s) for s in self.subs}
         self.init_freestream()
         self.turbulence = None
+        self.implicit = None  # ImplicitSolver (rans, urans), built on first use (implicit_solver)
+        self._steps_written = 0  # rows of implicit.steps already in subiterations.dat
         self.integrator = Integrator(self)
-        if cfg.solver.mode == "rans" and cfg.rans.turbulence == "sa" and self.level == 0:
+        if cfg.implicit and cfg.rans.turbulence.startswith("sa") and self.level == 0:
             from .numerics.sa import SAModel
 
             self.turbulence = SAModel(self)
+            if self.turbulence.rc and cfg.solver.mode == "urans":
+                log.warning("SA-RC in solver.mode: urans uses the steady DS/Dt = u.grad S (no time derivative of S)")
         if cfg.init.type == "channel" and self.level == 0:
             self.init_channel()
         if coarse_of is None and cfg.deform is not None and cfg.deform.tables is not None:
@@ -213,6 +217,7 @@ class Solver:
         for s in self.subs:  # same dict object: holders of solver.metrics see the new entries
             self.metrics[s.id] = compute_metrics(s.xp, self.prec, s.device)
         self._wall_distance = None
+        self._last_force = None  # the cached forces.dat row belongs to the old geometry
         self.integrator.refresh_geometry()
 
     def set_incidence(self, alpha: float | None = None, beta: float | None = None) -> None:
@@ -222,8 +227,17 @@ class Solver:
             self.cfg.flow.alpha = float(alpha)
         if beta is not None:
             self.cfg.flow.beta = float(beta)
+        self._last_force = None  # the force axes changed
         for lev in [self, *(self._coarse or [])]:
             lev.integrator.refresh_freestream()
+
+    def implicit_solver(self):
+        """The implicit solver (solver.mode: rans, urans), built on first use."""
+        if self.implicit is None:
+            from .numerics.implicit import ImplicitSolver
+
+            self.implicit = ImplicitSolver(self)
+        return self.implicit
 
     # ---- state ------------------------------------------------------------------------------
     def _alloc_state(self, s: SubBlock) -> wp.array:
@@ -373,7 +387,7 @@ class Solver:
         return xf, S
 
     # ---- force monitor ------------------------------------------------------------------------
-    FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
+    FORCE_COLUMNS = FORCE_COLUMNS
 
     def force_axes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(drag, lift, side) unit vectors: drag along the free stream, lift = flow.lift_axis made
@@ -409,6 +423,15 @@ class Solver:
 
     def _log_forces(self, step: int | None = None) -> str:
         """Append a row (step, time, FORCE_COLUMNS) to forces.dat; returns a summary for the log."""
+        return self._force_summary(self._force_row(step))
+
+    def _force_row(self, step: int | None = None) -> np.ndarray:
+        """FORCE_COLUMNS of the current state, appended to forces.dat as (step, time, columns); a
+        second call at the same step (steady runs: log line and convergence sample) reuses the row."""
+        step = self.step if step is None else step
+        cached = getattr(self, "_last_force", None)
+        if cached is not None and cached[0] == step and cached[1] == self.time:
+            return cached[2]
         c = self.force_coefficients()
         path = self.out_dir / "forces.dat"
         new = not path.exists()
@@ -418,8 +441,11 @@ class Solver:
                 fh.write("# step time " + " ".join(self.FORCE_COLUMNS)
                          + "  (all wall faces, nondimensional; moments about flow.moment_center; "
                            "time 0 in steady runs)\n")
-            fh.write(f"{self.step if step is None else step} {self.time:.10e} "
-                     + " ".join(f"{v:.10e}" for v in c) + "\n")
+            fh.write(f"{step} {self.time:.10e} " + " ".join(f"{v:.10e}" for v in c) + "\n")
+        self._last_force = (step, self.time, c)
+        return c
+
+    def _force_summary(self, c: np.ndarray) -> str:
         return (f"  CL {c[3]:.5f} CD {c[4]:.5f} CM {c[10]:.5f}" if self.cfg.flow.ref_area
                 else f"  F {c[0]:.4e} {c[1]:.4e} {c[2]:.4e}")
 
@@ -436,15 +462,22 @@ class Solver:
                            for i in (0, 1) for j in (0, 1) for k in (0, 1))
 
     def advance(self, nsteps: int | None = None, t_end: float | None = None, log_every: int = 0) -> None:
-        """Advance ``nsteps`` steps and/or until ``t_end`` (final step clipped to hit t_end)."""
+        """Advance ``nsteps`` steps and/or until ``t_end`` (final step clipped to hit t_end):
+        explicit RK3 steps or, with solver.mode: urans, implicit dual-time steps of size run.dt."""
         cfg = self.cfg
+        dual = cfg.solver.mode == "urans"
         n = 0
         t_wall = _time.perf_counter()
         while (nsteps is None or n < nsteps) and (t_end is None or self.time < t_end - 1e-14 * max(1.0, t_end)):
             dt = cfg.run.dt if cfg.run.dt is not None else self.integrator.compute_dt(cfg.numerics.cfl)
             if t_end is not None:
                 dt = min(dt, t_end - self.time)
-            self.integrator.step(dt, self.time)
+                if dual and t_end - self.time - dt < 1e-6 * dt:
+                    dt = t_end - self.time  # no round-off sized last step
+            if dual:
+                sub = self.implicit_solver().step(dt, self.time)
+            else:
+                self.integrator.step(dt, self.time)
             self.time += dt
             self.step += 1
             n += 1
@@ -463,6 +496,12 @@ class Solver:
                     extra += f"  u_tau(wm) {self.integrator.wall_friction_velocity():.5f}"
                 if self.has_walls():
                     extra += self._log_forces()
+                if dual:
+                    self._write_subiterations()
+                    nut = f" nut {sub[7]:.1e}" if self.turbulence is not None else ""
+                    log.info("step %8d  t %.6e  dt %.3e  subits %d  drop %.1e%s  (%.1f s)%s", self.step, self.time, dt,
+                             sub[3], sub[6], nut, el, extra)
+                    continue
                 log.info("step %8d  t %.6e  dt %.3e  res(rho,rhoE) %.3e %.3e  %.3g Mcell-steps/s%s",
                          self.step, self.time, dt, res[0], res[4], ncell * n / el / 1e6, extra)
                 if not np.all(np.isfinite(res)):
@@ -471,8 +510,8 @@ class Solver:
                 break
 
     def run(self) -> None:
-        """Run according to cfg.run: steps/t_end, output, restart cadence (solver.mode: les), or
-        the steady implicit iterations (solver.mode: rans), coupled with the beam when an
+        """Run according to cfg.run: steps/t_end, output, restart cadence (solver.mode: les, urans),
+        or the steady implicit iterations (solver.mode: rans), coupled with the beam when an
         aeroelastic block is given."""
         if self.cfg.solver.mode == "rans":
             if self.cfg.aeroelastic is not None:
@@ -483,13 +522,13 @@ class Solver:
                 self.run_steady()
             return
         cfg = self.cfg.run
-        forces = self.out_dir / "forces.dat"
-        if self.step == 0:  # fresh run: start a new force history
-            forces.unlink(missing_ok=True)
-        elif forces.exists():  # restart: append, dropping rows written after the restart step
-            keep = [ln for ln in forces.read_text().splitlines(keepends=True)
-                    if ln.startswith("#") or int(ln.split()[0]) <= self.step]
-            forces.write_text("".join(keep))
+        for history in (self.out_dir / "forces.dat", self.out_dir / "subiterations.dat"):
+            if self.step == 0:  # fresh run: start a new history
+                history.unlink(missing_ok=True)
+            elif history.exists():  # restart: append, dropping rows written after the restart step
+                keep = [ln for ln in history.read_text().splitlines(keepends=True)
+                        if ln.startswith("#") or int(ln.split()[0]) <= self.step]
+                history.write_text("".join(keep))
         writer = SnapshotWriter(self.out_dir)
         self.write_output(writer)
         target = cfg.steps if cfg.steps > 0 else None
@@ -512,27 +551,78 @@ class Solver:
         if not cfg.output_every or self.step % cfg.output_every != 0:
             self.write_output(writer)
         self.write_stats()
+        self._write_subiterations()
+        if self.implicit is not None and self.implicit.unconverged:
+            log.warning("dual time: %d of %d steps ended at rans.dual_time.max_subiterations before the unsteady "
+                        "residual dropped by %g (subiterations.dat); rans.linear_solver: fgmres, a larger "
+                        "rans.krylov_restart or a smaller run.dt converge faster", self.implicit.unconverged, len(self.implicit.steps),
+                        self.cfg.rans.dual_time.tolerance)
         self.write_restart(self.out_dir / "restart_final.npz")
 
-    def run_steady(self, max_iterations: int | None = None, write: bool = True) -> bool:
-        """Implicit pseudo-time iterations to a steady state (numerics/implicit.py), at most
-        ``max_iterations`` (default rans.max_iterations). Writes the convergence history
-        (convergence.dat) and, with ``write``, the final field and a restart."""
-        from .numerics.implicit import ImplicitSolver
+    def _write_subiterations(self) -> None:
+        """Append the physical steps (ImplicitSolver.STEP_COLUMNS) not yet written to subiterations.dat."""
+        imp = self.implicit
+        if imp is None or self._steps_written >= len(imp.steps):
+            return
+        path = self.out_dir / "subiterations.dat"
+        new = not path.exists()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as fh:
+            if new:
+                fh.write("# " + " ".join(imp.STEP_COLUMNS) + "  (dual time: unsteady residual of the first and last "
+                         "subiteration; linear: sweeps, Krylov vectors or multigrid cycles)\n")
+            for n, t, dt, sub, r0, r1, drop, nut, lin in imp.steps[self._steps_written:]:
+                fh.write(f"{n} {t:.10e} {dt:.6e} {sub} {r0:.6e} {r1:.6e} {drop:.3e} {nut:.3e} {lin}\n")
+        self._steps_written = len(imp.steps)
 
-        if getattr(self, "implicit", None) is None:
-            self.implicit = ImplicitSolver(self)
-        monitor = None
+    def run_steady(self, max_iterations: int | None = None, write: bool = True) -> bool:
+        """Implicit pseudo-time iterations to a steady state (numerics/implicit.py): until the
+        residual has dropped by rans.tolerance, every rans.force_convergence criterion holds
+        (post/convergence.py) or ``max_iterations`` (default rans.max_iterations). Writes the
+        convergence history (convergence.dat), the force history (forces.dat: every log line and
+        force sample) and, with ``write``, the final field and a restart. Returns True unless the
+        iteration limit stopped the run."""
+        from .post.convergence import ForceConvergence
+
+        imp = self.implicit_solver()
+        fc = ForceConvergence(self.cfg.rans.force_convergence)
+        if fc and not self.has_walls():
+            raise ValueError("rans.force_convergence needs wall boundaries (forces are integrated over walls)")
+        monitor = stop = None
+        sampled = {}  # iteration -> all criteria hold (each due iteration enters the windows once)
+
+        def sample() -> bool:
+            it = imp.iteration
+            if it not in sampled:
+                sampled.clear()
+                sampled[it] = fc.add(it, self._force_row(step=it))
+            return sampled[it]
+
         if self.has_walls():
-            if self.implicit.iteration == 0:  # fresh run: start a new force history
+            if imp.iteration == 0:  # fresh run: start a new force history
                 (self.out_dir / "forces.dat").unlink(missing_ok=True)
-            monitor = lambda: self._log_forces(step=self.implicit.iteration)  # noqa: E731
-        converged = self.implicit.run(max_iterations, log_every=self.cfg.run.log_every,
-                                      history_file=self.out_dir / "convergence.dat", monitor=monitor)
-        self.step = self.implicit.iteration
-        log.info("steady solver %s after %d iterations (residual drop %.3e)",
-                 "converged" if converged else "stopped", self.step,
-                 self.implicit.history[-1][2] / self.implicit.res0 if self.implicit.history else float("nan"))
+                self._last_force = None
+
+            def monitor():
+                if fc.due(imp.iteration):
+                    sample()  # the status in the log line includes this iteration
+                text = self._force_summary(self._force_row(step=imp.iteration))
+                return text + (f"  [{fc.status()}]" if fc else "")
+
+        if fc:
+            def stop():
+                return fc.due(imp.iteration) and sample()
+
+        converged = imp.run(max_iterations, log_every=self.cfg.run.log_every,
+                            history_file=self.out_dir / "convergence.dat", monitor=monitor, stop=stop)
+        self.step = imp.iteration
+        drop = imp.history[-1][2] / imp.res0 if imp.history else float("nan")
+        if imp.stop_reason == "stop":
+            log.info("steady solver: forces converged after %d iterations (residual drop %.3e): %s",
+                     self.step, drop, fc.status())
+        else:
+            log.info("steady solver %s after %d iterations (residual drop %.3e)",
+                     "converged" if converged else "stopped", self.step, drop)
         if write:
             self.write_output()
             self.write_restart(self.out_dir / "restart_final.npz")
@@ -542,12 +632,14 @@ class Solver:
         g = self.ng
         return a[g:-g, g:-g, g:-g]
 
-    def parent_states(self) -> list[np.ndarray]:
-        """Assemble interior conservative states per parent block (float64)."""
+    def parent_states(self, U: dict[int, wp.array] | None = None) -> list[np.ndarray]:
+        """Assemble interior conservative states per parent block (float64): the current state, or
+        the padded arrays ``U`` per sub-block (a time level)."""
+        U = self.U if U is None else U
         out = [np.zeros(tuple(n - 1 for n in x.shape[:3]) + (5,)) for x in self.parent_blocks]
         for s in self.subs:
             lo, hi = s.lo, s.hi
-            out[s.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = self.interior(self.U[s.id].numpy())
+            out[s.parent][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = self.interior(U[s.id].numpy())
         return out
 
     def load_parent_states(self, states: list[np.ndarray]) -> None:
@@ -631,7 +723,8 @@ class Solver:
     def write_restart(self, path: str | Path) -> None:
         """State per parent block, the wall-model state (tau_w, q: the equilibrium model resumes
         warm-started, as in an uninterrupted run) and, once sampling has started, the accumulated
-        statistics sums (so long averaging windows survive interruptions)."""
+        statistics sums (so long averaging windows survive interruptions). Dual time adds the previous
+        time level and the last step, so BDF2 continues as in an uninterrupted run."""
         from .config import FACE_NAMES
 
         extra = {}
@@ -650,6 +743,13 @@ class Solver:
             extra.update({f"nut{b:04d}": a for b, a in enumerate(self.turbulence.parent_nut())})
         if self.aeroelastic is not None:
             extra.update(self.aeroelastic.restart_extra())
+        if I.dt_prev is not None:
+            extra["dt_prev"] = I.dt_prev
+            levels = self.parent_states({sid: d.U0 for sid, d in I.data.items()})
+            extra.update({f"prev{b:04d}": a for b, a in enumerate(levels)})
+            if self.turbulence is not None:
+                levels = self.turbulence.parent_nut(self.turbulence.nut_n)
+                extra.update({f"prevnut{b:04d}": a for b, a in enumerate(levels)})
         write_restart(path, self.step, self.time, self.parent_states(), self.prec.name, extra)
 
     def read_restart(self, path: str | Path) -> None:
@@ -660,6 +760,10 @@ class Solver:
         self.load_parent_states(states)
         if self.turbulence is not None and "nut0000" in extra:
             self.turbulence.load_parent_nut([extra[f"nut{b:04d}"] for b in range(len(states))])
+        if self.cfg.solver.mode == "urans" and not self._load_time_level(len(states), extra):
+            log.info("restart: no previous time level in %s (steady run): starting at step 0, t = 0 with BDF1", path)
+            self.step, self.time = 0, 0.0
+            return
         for d in self.integrator.data.values():
             s = d.sub
             for (ax, side), f in d.wm.items():
@@ -685,6 +789,22 @@ class Solver:
                     wall[(sid, ax, side)] = extra[key][self._wall_slices(s, ax)]
         self.integrator.set_stats_sums(int(extra["stats_count"]), cell, wall)
         log.info("restart: resumed statistics with %d samples", int(extra["stats_count"]))
+
+    def _load_time_level(self, nblocks: int, extra: dict) -> bool:
+        """Dual time: the previous time level and step of a restart file; False if it has none."""
+        I, T = self.integrator, self.turbulence
+        if "dt_prev" not in extra or (T is not None and "prevnut0000" not in extra):
+            return False
+        g = self.ng
+        for s in self.subs:
+            arr = np.zeros(s.padded_shape_cells(g) + (5,))
+            lo, hi = s.lo, s.hi
+            arr[g:-g, g:-g, g:-g] = extra[f"prev{s.parent:04d}"][lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+            I.data[s.id].U0 = wp.array(arr.astype(self.prec.np_dtype), dtype=self.prec.vec5, device=s.device)
+        if T is not None:
+            T.load_parent_nut([extra[f"prevnut{b:04d}"] for b in range(nblocks)], into=T.nut_n)
+        I.dt_prev = float(extra["dt_prev"])
+        return True
 
     # ---- diagnostics ------------------------------------------------------------------------
     def summary(self) -> str:
@@ -712,13 +832,17 @@ class Solver:
         lines.append(f"device load      : {self.device_load}")
         if self.line_axes is not None:
             lines.append(f"line axes        : {['ijk'[a] for a in self.line_axes]} (kept whole by the partitioner)")
-        if self.cfg.solver.mode == "rans":
+        if self.cfg.implicit:
             r = self.cfg.rans
             from .numerics.implicit import jacobian_type
 
-            lines.append(f"steady solver    : {r.smoother}, {r.sweeps} sweeps, {jacobian_type(self.cfg)} Jacobian "
+            lines.append(f"implicit solver  : {r.smoother}, {r.sweeps} sweeps, {jacobian_type(self.cfg)} Jacobian "
                          f"x {r.implicit_dissipation} (floor {r.jacobian_entropy_fix:g}), turbulence {r.turbulence}, "
                          f"residual {self.prec.name} / solve {r.solve_precision}, CFL {r.cfl_start:g} -> {r.cfl_max:g}")
+            if self.cfg.solver.mode == "urans":
+                q = r.dual_time
+                lines.append(f"dual time        : {q.scheme}, dt {self.cfg.run.dt:g}, {q.min_subiterations} to "
+                             f"{q.max_subiterations} subiterations, drop {q.tolerance:g}, CFL from {q.cfl_start:g}")
         nper = sum(1 for i in self.interfaces if i.periodic)
         lines.append(f"block interfaces : {len(self.interfaces)} one-sided ({nper} periodic)")
         gcl = max(m.gcl_max() for m in self.metrics.values())

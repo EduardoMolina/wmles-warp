@@ -5,12 +5,14 @@
               cases/tmr/2DZP/, git-ignored).
 2. race     : a small 3D box (relax, FGMRES, multigrid) run twice and with 1 and 4 partitions on
               the device must give the same bits (the CPU build runs kernels serially, so the tests
-              cannot see a data race), also for the multigrid coarse operators; device vs CPU
-              differences are reported.
+              cannot see a data race), also for the multigrid coarse operators and for the 4
+              sub-blocks' line kernels on concurrent streams vs one after the other
+              (rans.line_streams: 1); device vs CPU differences are reported.
 3. timing   : the pieces of an outer iteration and of the multigrid levels, a multigrid cycle and
               outer iterations with it (linear solver, FGMRES preconditioner) on an n^3 box, FP64
               residual / FP32 solve, and the line sweeps again with an FP32 residual (W and metrics
-              then need no FP64 -> FP32 conversion inside the sweeps).
+              then need no FP64 -> FP32 conversion inside the sweeps). The two kernels of a line
+              sweep are timed apart on every level, and the assembly also with Rusanov dissipation.
 4. memory   : device memory in use per cell.
 
     PYTHONPATH=src python verification/gpu_check.py                      # on the GPU node (cuda:0)
@@ -44,6 +46,7 @@ from wmles_wrap.io.plot3d import write_plot3d  # noqa: E402
 from wmles_wrap.numerics.implicit import ImplicitSolver, sweep_converged  # noqa: E402
 from wmles_wrap.numerics.multigrid import Multigrid  # noqa: E402
 from wmles_wrap.parallel.devices import init_warp  # noqa: E402
+from wmles_wrap.parallel.streams import launch_concurrent  # noqa: E402
 from wmles_wrap.solver import Solver  # noqa: E402
 
 LX, LY, LZ = 2.0, 1.0, 1.0
@@ -60,7 +63,7 @@ def box_grid(n: int) -> np.ndarray:
 
 
 def box_case(tmp: Path, n: int, device: str, partitions: int = 1, precision: str = "float64", levels: int = 3,
-             linear_solver: str = "fgmres") -> Solver:
+             linear_solver: str = "fgmres", rans: dict | None = None) -> Solver:
     grid = tmp / f"box{n}.p3d"
     if not grid.exists():
         write_plot3d(grid, [box_grid(n)])
@@ -70,7 +73,7 @@ def box_case(tmp: Path, n: int, device: str, partitions: int = 1, precision: str
         "sgs": {"model": "none"}, "wall_model": {"type": "none"},
         "numerics": {"flux": "roe_muscl", "precision": precision},
         "solver": {"mode": "rans"},
-        "rans": {"turbulence": "sa", "linear_solver": linear_solver, "multigrid": {"levels": levels}},
+        "rans": {"turbulence": "sa", "linear_solver": linear_solver, "multigrid": {"levels": levels}, **(rans or {})},
         "boundaries": [{"faces": ["jmin", "jmax"], "type": "wall"}],
         "periodic": [{"translation": [LX, 0, 0]}, {"translation": [0, 0, LZ]}],
         "run": {"log_every": 10**6}, "output": {"dir": str(tmp / "out")},
@@ -130,8 +133,8 @@ def check_correct(device: str, levels: list[int], cpu: bool) -> dict:
 
 
 # ---- 2. data races and partition independence ----------------------------------------------------
-def _iterate(tmp, n, device, partitions, solver, iterations):
-    s = box_case(tmp, n, device, partitions, linear_solver=solver)
+def _iterate(tmp, n, device, partitions, solver, iterations, rans=None):
+    s = box_case(tmp, n, device, partitions, linear_solver=solver, rans=rans)
     s.implicit = ImplicitSolver(s)
     for _ in range(iterations):
         s.implicit.iterate()
@@ -154,13 +157,20 @@ def check_race(tmp: Path, device: str, cpu: bool, n: int = 32, iterations: int =
     out, ok = {}, True
     for solver in ("relax", "fgmres", "multigrid"):
         a = _iterate(tmp, n, device, 1, solver, iterations)
+        four = _iterate(tmp, n, device, 4, solver, iterations)
         for name, b in (("repeat", _iterate(tmp, n, device, 1, solver, iterations)),
-                        ("4 partitions", _iterate(tmp, n, device, 4, solver, iterations))):
+                        ("4 partitions", four)):
             same = all(np.array_equal(a[k], b[k]) for k in a)
             diff = max(max_rel(b["U"], a["U"]), max_rel(b["nut"], a["nut"]))
             out[f"{solver} {name}"] = {"identical": same, "max_rel_diff": diff}
             print(f"  {solver:6s} {name:13s}: {'identical' if same else f'DIFFERENT (max relative {diff:.1e})'}")
             ok &= same
+        # the line kernels of the 4 sub-blocks run concurrently on CUDA streams (rans.line_streams)
+        seq = _iterate(tmp, n, device, 4, solver, iterations, rans={"line_streams": 1})
+        same = all(np.array_equal(four[k], seq[k]) for k in four)
+        out[f"{solver} streams"] = {"identical": same}
+        print(f"  {solver:6s} {'streams':13s}: {'identical' if same else 'DIFFERENT'} to sequential launches")
+        ok &= same
         if cpu and device != "cpu":
             c = _iterate(tmp, n, "cpu", 1, solver, iterations)
             diff = max(max_rel(a["U"], c["U"]), max_rel(a["nut"], c["nut"]))
@@ -219,6 +229,25 @@ def _apply(op, out):
                           op.jc, L.D, L.Lo, L.Up, L.dq], outputs=[out[sid]], device=d.sub.device)
 
 
+def _half_sweep(op, part: int) -> None:
+    """Only k_offrhs (part 0: one thread per cell) or k_line (part 1: one thread per line) of a line
+    sweep, both colours, without the halo exchange. k_line alone overwrites Y with its forward result,
+    so the values are meaningless (the timing does not depend on them): reassemble afterwards."""
+    for color in (0, 1) if op.cfg.smoother == "zebra" else (-1,):
+        launch_concurrent([chain[part] for chain in op.sweep_launches(color)], op.cfg.line_streams)
+
+
+def _time_assembly(T, imp) -> None:
+    """Mean-flow assembly with the Roe operator, and with the Rusanov dissipation in the same kernel:
+    the difference is the cost of the |A_Roe| blocks, the rest is everything else in the kernel."""
+    T("assemble line blocks (mean flow)", lambda: imp.assemble(100.0))
+    jc = imp.jc
+    imp.jc = type(jc)(0.0, *list(jc)[1:])
+    T("assemble, Rusanov dissipation", lambda: imp.assemble(100.0))
+    imp.jc = jc
+    imp.assemble(100.0)
+
+
 def _krylov_bytes(kr) -> int:
     return sum(a.capacity for w in kr.ws.values() for a in w.values() if isinstance(a, wp.array))
 
@@ -238,8 +267,10 @@ def _timing_fp64(tmp: Path, device: str, n: int, reps: int) -> tuple[dict, dict,
     T("residual (mean flow, ghosts)", lambda: I.rhs(0.0, 0))
     T("residual (SA)", turb.residual)
     T("residual norms (mean flow + SA)", lambda: (I.residual_norms(), turb.residual_norm()))
-    T("assemble line blocks (mean flow)", lambda: imp.assemble(100.0))
+    _time_assembly(T, imp)
     T("assemble line blocks (SA)", lambda: turb.assemble(100.0))
+    T("line factorization (mean flow)", imp.factor)
+    T("line factorization (SA)", lambda: turb.factor(cfg.line_streams))
     sweep = T("line sweep (mean flow)", lambda: imp.relax(sweeps=1))
     T("line sweep (SA)", lambda: turb.relax(cfg, True, sweeps=1))
     T("sweep convergence check", lambda: sweep_converged([(L.dq, L.dq2) for L in imp.lines.values()], s.ng,
@@ -298,6 +329,8 @@ def _timing_fp64(tmp: Path, device: str, n: int, reps: int) -> tuple[dict, dict,
         T(f"level {lev}: line sweep", lambda: op.relax(sweeps=1), ncells=nc)
         T(f"level {lev}: linear residual (apply)", lambda: _apply(op, out), ncells=nc)
         del out
+        T(f"level {lev}: sweep, off-line rhs only", lambda: _half_sweep(op, 0), ncells=nc)
+        T(f"level {lev}: sweep, substitution only", lambda: _half_sweep(op, 1), ncells=nc)
 
     # the cycle (M4) and outer iterations with it: the multigrid linear solver, FGMRES + multigrid
     c = cfg.multigrid
@@ -342,7 +375,7 @@ def _timing_fp32(tmp: Path, device: str, n: int, reps: int, ncells: int) -> tupl
     print("  FP32 residual / FP32 solve")
     T = Timer(device, reps, ncells)
     T("residual (mean flow, ghosts)", lambda: s.integrator.rhs(0.0, 0))
-    T("assemble line blocks (mean flow)", lambda: imp.assemble(100.0))
+    _time_assembly(T, imp)
     sweep = T("line sweep (mean flow)", lambda: imp.relax(sweeps=1))
     return T.data, sweep
 

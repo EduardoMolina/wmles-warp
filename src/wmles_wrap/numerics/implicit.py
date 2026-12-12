@@ -37,9 +37,10 @@ blocks act on temperature, not on rho E: heat conduction couples the energy equa
 rho u through T. Other physical BCs are explicit (ghost dQ = 0).
 
 Relaxation along lines (the parent block's line axis, kept whole by the partitioner): one thread
-per line runs a block-tridiagonal Thomas solve with the stored 5x5 line blocks; the four
-off-line neighbours, and line neighbours across block interfaces, enter the right-hand side
-through matrix-free products O_f dQ_j with the latest available dQ_j. ``zebra`` colours lines by
+per line runs a block-tridiagonal Thomas solve with the stored 5x5 line blocks (factored once per
+assembly, so a sweep only substitutes); the four off-line neighbours, and line neighbours across
+block interfaces, enter the right-hand side through matrix-free products O_f dQ_j with the latest
+available dQ_j, evaluated one thread per cell before the serial line solve (``k_offrhs``). ``zebra`` colours lines by
 the parity of their parent-block off-line indices (red-black line Gauss-Seidel, in place);
 ``line_jacobi`` uses the previous sweep everywhere. dQ ghosts across interfaces are exchanged
 after every colour/sweep, so the iteration does not depend on the partitioning.
@@ -48,6 +49,15 @@ The CFL follows switched evolution relaxation (SER), rounded to 4 significant di
 round-off of the global norm (summation order) cannot make runs partitioning-dependent. A linear
 solve that returns a non-finite correction is redone at a tenth of the CFL (up to three times);
 that CFL then caps the ramp and doubles every iteration, so the state never sees the NaN.
+
+Dual time stepping (solver.mode: urans, ``ImplicitSolver.step``): every physical step solves
+
+    R*(Q) = R(Q, t_{n+1}) - V [c0 (Q - Q_n) - c1 (Q_n - Q_{n-1})] = 0
+
+(BDF2 with variable steps, BDF1 for the first one: ``bdf_coefficients``) with the same iteration,
+from Q = Q_n. The residual kernels subtract the physical time derivative, so norms, right-hand sides
+and Jacobian-free products contain it; the operators add c0 V to V / dtau on the diagonal (``dts``
+holds the sum), fully implicit, so dtau needs no limit relative to the physical step.
 """
 
 # NOTE: no "from __future__ import annotations": Warp must resolve closure types in kernel signatures.
@@ -62,6 +72,7 @@ import numpy as np
 import warp as wp
 
 from ..grid.block import face_axis
+from ..parallel.streams import launch_concurrent
 from ..precision import MixedPrecision, get_mixed, kernel_factory
 from .integrator import bc_code
 from .kernels import (BC_INFLOW_TOTAL, BC_OUTFLOW, BC_SLIP, BC_WALL_ADIABATIC, BC_WALL_ISOTHERMAL,
@@ -70,6 +81,15 @@ from .mixed import block_kernels, mixed_kernels
 from .reductions import max_diff
 
 log = logging.getLogger("wmles_wrap")
+
+
+def bdf_coefficients(scheme: str, dt: float, dt_prev: float | None) -> tuple[float, float]:
+    """(c0, c1) of dQ/dt = c0 (Q_{n+1} - Q_n) - c1 (Q_n - Q_{n-1}) at t_{n+1}: BDF2 for the steps
+    dt_prev, dt, or BDF1 (also without a previous step)."""
+    if scheme == "bdf1" or dt_prev is None:
+        return 1.0 / dt, 0.0
+    w = dt / dt_prev
+    return (1.0 + 2.0 * w) / ((1.0 + w) * dt), w * w / ((1.0 + w) * dt)
 
 
 @kernel_factory
@@ -420,6 +440,7 @@ def implicit_kernels(mp: MixedPrecision):
         Sk: wp.array3d(dtype=rv3),
         vol: wp.array3d(dtype=rs),
         cfl: s,
+        ct0: s,
         ng: int,
         nc: wp.vec3i,
         la: int,
@@ -448,7 +469,8 @@ def implicit_kernels(mp: MixedPrecision):
         if p.viscous == 1:
             mu = visc(Wi[4] / (Wi[0] * s(p.R)), p) + s(mut[idx[0], idx[1], idx[2]])
             lam = lam + two * mu / Wi[0] * wp.max(four_thirds, g / s(p.prandtl)) * ssum / Vi
-        dsc = lam / cfl
+        # plus the physical time derivative ct0 V (dual time; 0 when steady)
+        dsc = lam / cfl + ct0 * Vi
         Dm = m55()
         lo_b = m55()
         up_b = m55()
@@ -594,7 +616,34 @@ def implicit_kernels(mp: MixedPrecision):
                                                                           p, jc, D, Lo, Up, x, idx)
 
     @wp.kernel(module="unique")
-    def k_line(
+    def k_factor(
+        ng: int,
+        nc: wp.vec3i,
+        la: int,
+        D: wp.array3d(dtype=m55),
+        Lo: wp.array3d(dtype=m55),
+        Up: wp.array3d(dtype=m55),
+        Dinv: wp.array3d(dtype=m55),
+        G: wp.array3d(dtype=m55),
+    ):
+        """Block-Thomas forward elimination of every line (it depends on the blocks only, so it is
+        done once per assembled system and not in every sweep): Dinv = (D - Lo G_prev)^-1 and
+        G = Dinv Up."""
+        t1, t2 = wp.tid()
+        n = nc[la]
+        Gp = m55()
+        for c in range(n):
+            idx = cell(la, c + ng, t1 + ng, t2 + ng)
+            Dc = D[idx[0], idx[1], idx[2]]
+            if c > 0:
+                Dc = Dc - Lo[idx[0], idx[1], idx[2]] * Gp
+            inv = block_inverse(Dc)
+            Gp = inv * Up[idx[0], idx[1], idx[2]]
+            Dinv[idx[0], idx[1], idx[2]] = inv
+            G[idx[0], idx[1], idx[2]] = Gp
+
+    @wp.kernel(module="unique")
+    def k_offrhs(
         W: wp.array3d(dtype=rv5),
         mut: wp.array3d(dtype=rs),
         Si: wp.array3d(dtype=rv3),
@@ -607,57 +656,88 @@ def implicit_kernels(mp: MixedPrecision):
         fcode: wp.array(dtype=int),
         p: Params,
         jc: v4,
-        D: wp.array3d(dtype=m55),
-        Lo: wp.array3d(dtype=m55),
-        Up: wp.array3d(dtype=m55),
         rhs: wp.array3d(dtype=v5),
         dq_in: wp.array3d(dtype=v5),
         color: int,
         offset: int,
+        n2: int,
+        Y: wp.array3d(dtype=v5),
+    ):
+        """Right-hand side of a line sweep, one thread per cell: Y = rhs minus the off-line
+        neighbours and the line neighbours across interfaces/partition faces (latest dq_in). These
+        products do not depend on the line's own solution, so they are taken out of the serial
+        k_line. Launch dims (n, n1, h2) with the line axis la < 2, (n1, h2, n) with la = 2, so the
+        fastest thread index runs along k (contiguous); zebra colours as in k_line."""
+        x0, x1, x2 = wp.tid()
+        t1 = x1
+        h2 = x2
+        c = x0
+        if la == 2:
+            t1 = x0
+            h2 = x1
+            c = x2
+        t2 = h2
+        if color >= 0:
+            t2 = 2 * h2 + (offset + t1 + color) % 2
+            if t2 >= n2:
+                return
+        idx = cell(la, c + ng, t1 + ng, t2 + ng)
+        r = rhs[idx[0], idx[1], idx[2]]
+        Wi = to_s5(W[idx[0], idx[1], idx[2]])
+        Vi = s(vol[idx[0], idx[1], idx[2]])
+        for a in range(3):
+            for side in range(2):
+                nb = wp.vec3i(idx[0], idx[1], idx[2])
+                if side == 0:
+                    nb[a] = nb[a] - 1
+                else:
+                    nb[a] = nb[a] + 1
+                inside = nb[a] >= ng and nb[a] < ng + nc[a]
+                code = fcode[2 * a + side]
+                # skip line neighbours inside the block (in the line solve) and physical boundaries
+                # (folded into D or explicit)
+                use = (not (a == la and inside)) and (inside or code < 0)
+                if use:
+                    S = face_S(Si, Sj, Sk, idx, a, side)
+                    Wj = to_s5(W[nb[0], nb[1], nb[2]])
+                    Vj = s(vol[nb[0], nb[1], nb[2]])
+                    mf = half * s(mut[idx[0], idx[1], idx[2]] + mut[nb[0], nb[1], nb[2]])
+                    K = visc_K(Wi, Wj, S, Vi, Vj, mf, p)
+                    r = r - off_vec(Wi, Wj, S, K, dq_in[nb[0], nb[1], nb[2]], jc, p)
+        Y[idx[0], idx[1], idx[2]] = r
+
+    @wp.kernel(module="unique")
+    def k_line(
+        nc: wp.vec3i,
+        ng: int,
+        la: int,
+        Lo: wp.array3d(dtype=m55),
+        Dinv: wp.array3d(dtype=m55),
         G: wp.array3d(dtype=m55),
+        color: int,
+        offset: int,
+        n2: int,
         Y: wp.array3d(dtype=v5),
         dq_out: wp.array3d(dtype=v5),
     ):
-        t1, t2 = wp.tid()
-        if color >= 0 and (offset + t1 + t2) % 2 != color:
-            return
-        g = s(p.gamma)
+        """One line sweep after k_offrhs (Y = the right-hand side of each line): forward and back
+        substitution with the k_factor elimination, Y holding the forward result. With color >= 0
+        only the lines of that zebra colour, (offset + t1 + t2) % 2 == color: the launch covers half
+        of the second line index (n2 lines), so the threads of a warp all have a line."""
+        t1, h2 = wp.tid()
+        t2 = h2
+        if color >= 0:
+            t2 = 2 * h2 + (offset + t1 + color) % 2
+            if t2 >= n2:
+                return
         n = nc[la]
-        Gp = m55()
         yp = v5()
         for c in range(n):
             idx = cell(la, c + ng, t1 + ng, t2 + ng)
-            r = rhs[idx[0], idx[1], idx[2]]
-            Wi = to_s5(W[idx[0], idx[1], idx[2]])
-            Vi = s(vol[idx[0], idx[1], idx[2]])
-            for a in range(3):
-                for side in range(2):
-                    nb = wp.vec3i(idx[0], idx[1], idx[2])
-                    if side == 0:
-                        nb[a] = nb[a] - 1
-                    else:
-                        nb[a] = nb[a] + 1
-                    inside = nb[a] >= ng and nb[a] < ng + nc[a]
-                    code = fcode[2 * a + side]
-                    # skip line neighbours inside the block (in the line solve) and physical boundaries
-                    # (folded into D or explicit)
-                    use = (not (a == la and inside)) and (inside or code < 0)
-                    if use:
-                        S = face_S(Si, Sj, Sk, idx, a, side)
-                        Wj = to_s5(W[nb[0], nb[1], nb[2]])
-                        Vj = s(vol[nb[0], nb[1], nb[2]])
-                        mf = half * s(mut[idx[0], idx[1], idx[2]] + mut[nb[0], nb[1], nb[2]])
-                        K = visc_K(Wi, Wj, S, Vi, Vj, mf, p)
-                        r = r - off_vec(Wi, Wj, S, K, dq_in[nb[0], nb[1], nb[2]], jc, p)
-            L = Lo[idx[0], idx[1], idx[2]]
-            Dc = D[idx[0], idx[1], idx[2]]
+            r = Y[idx[0], idx[1], idx[2]]
             if c > 0:
-                Dc = Dc - L * Gp
-                r = r - L * yp
-            inv = block_inverse(Dc)
-            Gp = inv * Up[idx[0], idx[1], idx[2]]
-            yp = inv * r
-            G[idx[0], idx[1], idx[2]] = Gp
+                r = r - Lo[idx[0], idx[1], idx[2]] * yp
+            yp = Dinv[idx[0], idx[1], idx[2]] * r
             Y[idx[0], idx[1], idx[2]] = yp
         x = v5(yp)
         last = cell(la, n - 1 + ng, t1 + ng, t2 + ng)
@@ -697,7 +777,7 @@ def implicit_kernels(mp: MixedPrecision):
         i = wp.tid()
         J[i] = wall_jac(to_s5(W[i]), to_s3(S[i]), p)
 
-    return k_assemble, k_line, k_update, k_apply, k_wall_jac, k_linres
+    return k_assemble, k_factor, k_offrhs, k_line, k_update, k_apply, k_wall_jac, k_linres
 
 
 @kernel_factory
@@ -771,16 +851,20 @@ class _Lines:
     D: wp.array
     Lo: wp.array
     Up: wp.array
+    Dinv: wp.array  # line factorization (k_factor): inverted pivots and G = Dinv Up
     G: wp.array
     Y: wp.array
     rhs: wp.array
     dq: wp.array
     dq2: wp.array
-    dts: wp.array  # V / dtau per cell
+    dts: wp.array  # V / dtau + c0 V per cell (c0: physical time derivative, 0 when steady)
 
 
 class ImplicitSolver:
-    """Outer pseudo-time iterations for ``solver.mode: rans`` (see module docstring)."""
+    """Outer pseudo-time iterations for ``solver.mode: rans`` and the physical steps of ``urans``
+    (see module docstring)."""
+
+    STEP_COLUMNS = ("step", "time", "dt", "subiterations", "res_first", "res_last", "drop", "nut_drop", "linear")
 
     def __init__(self, solver, krylov: bool = True):
         """``krylov``: build the FGMRES workspace if rans.linear_solver asks for it (False for the
@@ -788,8 +872,8 @@ class ImplicitSolver:
         self.s = solver
         self.cfg = solver.cfg.rans
         self.mp = get_mixed(solver.prec.name, self.cfg.solve_precision)
-        (self.k_assemble, self.k_line, self.k_update, self.k_apply, self.k_wall_jac,
-         self.k_linres) = implicit_kernels(self.mp)
+        (self.k_assemble, self.k_factor, self.k_offrhs, self.k_line, self.k_update, self.k_apply,
+         self.k_wall_jac, self.k_linres) = implicit_kernels(self.mp)
         self.k_rhs, _ = mixed_kernels(self.mp)
         self.k_bad5, self.k_bad1 = check_kernels(self.mp)
         # CFL cap after a non-finite linear correction (retried at a tenth of the CFL); it doubles
@@ -801,8 +885,16 @@ class ImplicitSolver:
         self.jc = wp.types.vector(4, self.mp.solve.scalar)(
             1.0 if self.jacobian == "roe" else 0.0, self.cfg.implicit_dissipation, self.cfg.jacobian_entropy_fix,
             self.cfg.jacobian_entropy_fix_linear)
+        # first CFL of the ramp: of the run (steady) or of every physical step (dual time)
+        self.cfl_start = (min(self.cfg.dual_time.cfl_start, self.cfg.cfl_max) if solver.cfg.solver.mode == "urans"
+                          else self.cfg.cfl_start)
         self.iteration = 0
+        self.time = 0.0  # time of the residual (dual time: the new level)
+        # dual time, one row per physical step (STEP_COLUMNS)
+        self.steps: list[tuple] = []
+        self.unconverged = 0  # physical steps that ended at max_subiterations above the tolerance
         self.last_sweeps = 0
+        self.factored = False  # Dinv, G match the assembled D, Lo, Up (reset by every change of D)
         self.res0 = None
         self.history: list[tuple[int, float, float, np.ndarray]] = []
         sp = self.mp.solve
@@ -813,7 +905,7 @@ class ImplicitSolver:
             z = lambda dt: wp.zeros(sb.padded_shape_cells(ng), dtype=dt, device=sb.device)  # noqa: E731
             self.lines[sid] = _Lines(
                 la=lay.la, dims=lay.dims, offset=lay.offset, fcode=lay.fcode,
-                D=z(sp.mat55), Lo=z(sp.mat55), Up=z(sp.mat55), G=z(sp.mat55), Y=z(sp.vec5),
+                D=z(sp.mat55), Lo=z(sp.mat55), Up=z(sp.mat55), Dinv=z(sp.mat55), G=z(sp.mat55), Y=z(sp.vec5),
                 rhs=z(sp.vec5), dq=z(sp.vec5), dq2=z(sp.vec5), dts=z(sp.scalar))
         self.turb = solver.turbulence
         self.res0_turb = None
@@ -842,11 +934,11 @@ class ImplicitSolver:
         return float(np.sqrt(np.sum((per / self.ref) ** 2))), per
 
     def cfl(self, res: float) -> float:
-        c = self.cfg
+        c, start = self.cfg, self.cfl_start
         if self.res0 is None or res <= 0:
-            val = c.cfl_start
+            val = start
         else:
-            val = min(c.cfl_max, max(c.cfl_start, c.cfl_start * (self.res0 / res) ** c.ser_exponent))
+            val = min(c.cfl_max, max(start, start * (self.res0 / res) ** c.ser_exponent))
         return float(f"{val:.4g}")
 
     def assemble(self, cfl: float) -> None:
@@ -869,28 +961,62 @@ class ImplicitSolver:
         self.last_sweeps = sweeps
         return n
 
-    def assemble_operator(self, cfl: float) -> None:
-        """The blocks D, Lo, Up and V/dtau from the current W and mu_t (with ghosts); zeroes the
+    def assemble_operator(self, cfl: float, c0: float | None = None) -> None:
+        """The blocks D, Lo, Up and dts = V/dtau + c0 V (c0 of the integrator's physical time
+        derivative unless given: coarse multigrid levels) from the current W and mu_t (with ghosts); zeroes the
         correction and leaves the right-hand side alone."""
         s, ng, P = self.s, self.s.ng, self.I.params
         sc = self.mp.solve.scalar
+        c0 = self.I.bdf[0] if c0 is None else c0
         for sid, d in self.I.data.items():
             L, m, dev = self.lines[sid], s.metrics[sid], d.sub.device
             wp.launch(self.k_assemble, dim=d.sub.nc,
-                      inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, sc(cfl), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, P,
-                              self.jc],
+                      inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, sc(cfl), sc(c0), ng, wp.vec3i(*d.sub.nc), L.la,
+                              L.fcode, P, self.jc],
                       outputs=[L.D, L.Lo, L.Up, L.dts], device=dev)
             L.dq.zero_()
             L.dq2.zero_()
+        self.factored = False
+
+    def factor(self) -> None:
+        """Forward elimination of every line (k_factor) for the assembled blocks; relax calls it
+        when the blocks changed (assemble_operator, or whoever writes D sets ``factored`` False)."""
+        ng = self.s.ng
+        launch_concurrent([(self.k_factor, L.dims, [ng, wp.vec3i(*d.sub.nc), L.la, L.D, L.Lo, L.Up], [L.Dinv, L.G],
+                            d.sub.device) for sid, d in self.I.data.items() for L in (self.lines[sid],)],
+                          self.cfg.line_streams)
+        self.factored = True
+
+    def sweep_launches(self, color: int) -> list[list[tuple]]:
+        """The launches of one colour of a line sweep (-1: line-Jacobi, all lines), one chain per
+        sub-block: the off-line right-hand side, one thread per cell, then the serial substitution
+        (in order on the sub-block's stream)."""
+        s, ng, P = self.s, self.s.ng, self.I.params
+        zebra = color >= 0
+        launches = []
+        for sid, d in self.I.data.items():
+            L, m = self.lines[sid], s.metrics[sid]
+            out = L.dq if zebra else L.dq2
+            n1, n2 = L.dims
+            h2 = (n2 + 1) // 2 if zebra else n2
+            nl, nc = d.sub.nc[L.la], wp.vec3i(*d.sub.nc)
+            launches.append([(self.k_offrhs, (n1, h2, nl) if L.la == 2 else (nl, n1, h2),
+                              [d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, nc, L.la, L.fcode, P, self.jc,
+                               L.rhs, L.dq, color, L.offset, n2], [L.Y], d.sub.device),
+                             (self.k_line, (n1, h2), [nc, ng, L.la, L.Lo, L.Dinv, L.G, color, L.offset, n2],
+                              [L.Y, out], d.sub.device)])
+        return launches
 
     def relax(self, sweeps: int | None = None) -> int:
         """Line relaxation sweeps on the assembled system; the correction ends up in ``dq``. With
         ``sweeps`` None: adaptive (rans.min_sweeps .. rans.sweeps, rans.sweep_tolerance). Returns
         the number of sweeps."""
-        s, ng, P = self.s, self.s.ng, self.I.params
+        s, ng = self.s, self.s.ng
         zebra = self.cfg.smoother == "zebra"
         fixed = sweeps is not None
         nmax = sweeps if fixed else self.cfg.sweeps
+        if not self.factored:
+            self.factor()
         done = 0
         for sweep in range(nmax):
             check = (not fixed) and sweep + 1 >= self.cfg.min_sweeps
@@ -898,14 +1024,7 @@ class ImplicitSolver:
                 for L in self.lines.values():
                     wp.copy(L.dq2, L.dq)
             for color in ((0, 1) if zebra else (-1,)):
-                for sid, d in self.I.data.items():
-                    L, m, dev = self.lines[sid], s.metrics[sid], d.sub.device
-                    out = L.dq if zebra else L.dq2
-                    wp.launch(self.k_line, dim=L.dims,
-                              inputs=[d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, wp.vec3i(*d.sub.nc), L.la, L.fcode,
-                                      P, self.jc, L.D, L.Lo, L.Up,
-                                      L.rhs, L.dq, color, L.offset, L.G, L.Y],
-                              outputs=[out], device=dev)
+                launch_concurrent(self.sweep_launches(color), self.cfg.line_streams)
                 if not zebra:
                     for L in self.lines.values():
                         L.dq, L.dq2 = L.dq2, L.dq
@@ -955,7 +1074,14 @@ class ImplicitSolver:
     def iterate(self) -> float:
         """Residual, CFL, assembly, line relaxation and update. Returns the residual norm of the
         state before the update."""
-        self.I.rhs(0.0, 0)
+        res, per, rt = self.evaluate()
+        self.correct(res, per, rt)
+        return res
+
+    def evaluate(self) -> tuple[float, np.ndarray, float]:
+        """Residuals of the current state at ``time`` and their norms (combined mean flow, per
+        variable, nu tilde); the first ones after a reset become the references res0, res0_turb."""
+        self.I.rhs(self.time, 0)
         res, per = self.residual_norm()
         rt = 0.0
         if self.turb is not None:
@@ -965,6 +1091,10 @@ class ImplicitSolver:
                 self.res0_turb = rt if rt > 0 else 1.0
         if self.res0 is None:
             self.res0 = res if res > 0 else 1.0
+        return res, per, rt
+
+    def correct(self, res: float, per: np.ndarray, rt: float) -> None:
+        """One pseudo-time correction from the residuals of the last ``evaluate``."""
         cfl = min(self.cfl(res), self.cfl_cap)
         coupled = self.krylov is not None and self.krylov.coupled
         for attempt in range(self.MAX_RETRIES + 1):
@@ -999,7 +1129,39 @@ class ImplicitSolver:
                 self.cfl_cap = math.inf
         self.iteration += 1
         self.history.append((self.iteration, cfl, res, per, rt, self.last_linear))
-        return res
+
+    # ---- dual time -----------------------------------------------------------------------------
+    def step(self, dt: float, t: float) -> tuple:
+        """One physical step from t to t + dt (module docstring): subiterations until the unsteady
+        residual has dropped by rans.dual_time.tolerance. It ends with a residual evaluation, so the
+        reported drop, the primitives and mu_t are those of the final state. Returns the row of
+        STEP_COLUMNS added to ``steps`` (its step number is the solver's, after this step)."""
+        c, I = self.cfg.dual_time, self.I
+        I.shift_time_levels()
+        if self.turb is not None:
+            self.turb.shift_time_levels()
+        I.bdf = bdf_coefficients(c.scheme, dt, I.dt_prev)
+        self.time = t + dt
+        self.res0 = self.res0_turb = None
+        self.history = []  # of this step only
+        n = linear = 0
+        while True:
+            res, per, rt = self.evaluate()
+            if not (math.isfinite(res) and math.isfinite(rt)):
+                raise FloatingPointError(f"residual is {res} (nut {rt}) at t = {self.time:.6g}, subiteration {n}")
+            steady = res <= c.absolute_tolerance and rt <= c.absolute_tolerance
+            done = res <= c.tolerance * self.res0 and (self.turb is None or rt <= c.tolerance * self.res0_turb)
+            if steady or (done and n >= c.min_subiterations) or n >= c.max_subiterations:
+                self.unconverged += not (steady or done)
+                break
+            self.correct(res, per, rt)
+            n += 1
+            linear += self.last_linear
+        I.dt_prev = dt
+        row = (self.s.step + 1, self.time, dt, n, self.res0, res, res / self.res0,
+               rt / self.res0_turb if self.turb is not None else 0.0, linear)
+        self.steps.append(row)
+        return row
 
     def converged(self) -> bool:
         h = self.history[-1]
@@ -1008,14 +1170,17 @@ class ImplicitSolver:
             ok = ok and h[4] <= self.cfg.tolerance * self.res0_turb
         return ok
 
-    def run(self, max_iterations: int | None = None, log_every: int = 10, history_file=None, monitor=None) -> bool:
-        """Iterate until the residual has dropped by ``rans.tolerance`` (returns True) or the
-        iteration limit is reached. The last norm is that of the final state. ``monitor()`` is
-        called at every log line (and after the last iteration) and returns text for it (the
-        force monitor)."""
+    def run(self, max_iterations: int | None = None, log_every: int = 10, history_file=None, monitor=None,
+            stop=None) -> bool:
+        """Iterate until the residual has dropped by ``rans.tolerance`` or ``stop()`` (called after
+        every iteration, e.g. the force-convergence test) returns True (returns True; the reason is
+        in ``stop_reason``: "residual" or "stop"), or the iteration limit is reached. The last norm
+        is that of the final state. ``monitor()`` is called at every log line (and after the last
+        iteration) and returns text for it (the force monitor)."""
         n = self.cfg.max_iterations if max_iterations is None else max_iterations
         t0 = _time.perf_counter()
         converged = False
+        self.stop_reason = None
         logged = -1
         for _ in range(n):
             res = self.iterate()
@@ -1038,7 +1203,10 @@ class ImplicitSolver:
             if not (math.isfinite(res) and math.isfinite(rt)):
                 raise FloatingPointError(f"residual is {res} (nut {rt}) at iteration {self.iteration}")
             if self.converged():
-                converged = True
+                converged, self.stop_reason = True, "residual"
+                break
+            if stop is not None and stop():
+                converged, self.stop_reason = True, "stop"
                 break
         if monitor is not None and self.iteration != logged and self.iteration > 0:
             monitor()  # the final state

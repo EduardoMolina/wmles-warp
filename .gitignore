@@ -18,3 +18,6 @@ cases/tmr/**/*.cgns
 cases/crm/*.cgns
 cases/crm/*.p3d
 cases/crm/out*/
+cases/oat15a/*.cgns
+cases/oat15a/*.pdf
+cases/oat15a/out*/

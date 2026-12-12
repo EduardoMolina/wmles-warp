@@ -24,8 +24,8 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R2 | Dissipative steady residual, then the SA model (negative-SA) | done (branch `rans-r2`) |
 | R3 | TMR verification: flat plate (2DZP), coflowing jet (2DCJ), bump (2DB), then NACA 0012 | in progress (branch `rans-r3`): TMR open BCs, unlimited κ-MUSCL; 2DZP, 2DB, 2DCJ, NACA 0012 α = 10° done (2DB ~0.5 % offsets open) |
 | R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels, M2 transfers, M3 coarse operators and M4 cycle (linear solver and FGMRES preconditioner) done, M5 (measurements) next |
-| R5 | Production steady RANS: NASA CRM (DPW-5/6) | not started |
-| R6 | Dual-time stepping (URANS) | not started |
+| R5 | Production steady RANS: NASA CRM (DPW-5/6) | started (branch `rans-r4`): force/moment stopping criterion; SA-RC and SA-QCR2000, validated on TMR NACA 0012 (SA-RC) and 3DSSD (SA-QCR2000) |
+| R6 | Dual-time stepping (URANS) | in progress (branch `rans-r6`): `solver.mode: urans`, BDF2, verified on the isentropic vortex, an unsteady SA MMS, cylinder shedding at Re = 100 and the steady TMR cases; OAT15A buffet set up, URANS runs to be done on the GPU node |
 | R7 | DDES / IDDES | not started |
 | R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1), the coupling loop with a C_L driver and the NASTRAN SOL 101/103 verification done; the CRM Case 2a run next |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
@@ -419,7 +419,7 @@ increment below).
   adaptive ≤ 128 sweeps, which this grid needs). JFNK on 353×161 not measured yet. Profile (2DZP 13 056, JFNK): 47 %
   preconditioner sweeps, 36 % residual evaluations, 8 % dot products and vector updates.
 
-**CRM L1 start-up (wall flux; [cases/crm/case_l1.yaml](../cases/crm/case_l1.yaml),
+**CRM L1 start-up (wall flux; [cases/crm/DPW5_l1.yaml](../cases/crm/DPW5_l1.yaml),
 [verification/crm_l1.py](../verification/crm_l1.py)).**
 - *Symptom.* The impulsive start (M 0.85, SA, CFL 5) diverged at iteration 4. The same happened
   laminar, at M 0.5 and inviscid, while a uniform free stream with far field everywhere was
@@ -633,6 +633,107 @@ increment below).
     - A coarsened 2DZP 69×49 equals the 35×25 file.
     - Bitwise partition independence of the V-cycle and of a JFNK + MG run.
     - The same converged C_f/C_D as relax.
+- **Done: line sweeps factored once and run concurrently over sub-blocks** (CRM L2 profile).
+  - *Profile* (A10G, CRM L2, 2.156 M cells, `DPW5_l1.yaml` settings: relax, zebra, adaptive
+    sweeps; 100 iterations in 231.5 s). Mean-flow `k_line` 54.3 % of the GPU time (56 584 calls,
+    2.2 ms each), SA `k_line` 35.0 % (88 044 calls, 0.92 ms each): about 13 mean-flow and 20 SA
+    sweeps per iteration over 22 sub-blocks and 2 colours. nvidia-smi showed SM ~100 % (a kernel
+    is running, not occupancy), memory ~10 %, ~100 W.
+  - *Cause: latency, not arithmetic.* One launch is one sub-block and one colour: a few hundred
+    lines (L1: 256–1024 lines of 48 cells per sub-block), i.e. threads, against ~123 k resident
+    threads on the A10G. Each thread walks its line serially, and every cell paid a 5×5 block
+    inverse and the matrix-free off-line products; the scalar SA sweep took almost half the time
+    of the 5×5 one. In a zebra launch, every other thread of a warp returned at once.
+  - *Changes:*
+    - `k_factor` (mean flow and SA) does the forward elimination once per assembled system and
+      stores the inverted pivots `Dinv` (SA: the pivots `Pv`) and G. `k_line` only substitutes.
+      `relax` factors when `factored` is False; `assemble_operator` and the multigrid
+      `galerkin_dts` (which rewrites the coarse D) reset it.
+    - SA: `k_assemble` stores the six off-line coefficients of each cell (`C`, computed there
+      already), so the SA `k_line` no longer evaluates `face_coefs_s`.
+    - Zebra launches cover only the lines of the colour (t2 = 2 h + parity), so warps are full.
+    - The sub-blocks of one GPU run concurrently on CUDA streams
+      ([parallel/streams.py](../src/wmles_wrap/parallel/streams.py), `rans.line_streams`, default
+      8; 1 = one after the other). The streams wait for the device's current stream, and it waits
+      for them before the halo exchange.
+  - *Results unchanged.* On CPU, every run of the TMR 2DZP plate with SA (1 and 3 partitions,
+    25 iterations: zebra, line-Jacobi, FGMRES on the operator, multigrid solver) is bitwise
+    identical to before. JFNK differs by ~1e-8 (U, ν̃) after 25 iterations: between Krylov
+    products the state stays perturbed (relative ~`fd_epsilon`), and the old SA sweep recomputed
+    its off-line coefficients from that state. Now they come from the assembly, so the SA
+    preconditioner is a fixed operator. Tests: a line-Jacobi sweep from zero, and the first zebra
+    colour, solve their tridiagonal systems exactly (mean flow and SA, 1 and 3 partitions; a broken
+    colour mapping fails it). `gpu_check.py` also compares 4 sub-blocks on streams with sequential
+    launches bit for bit, and times the factorizations.
+  - *Memory:* +128 B/cell in FP32 (`Dinv` 100, SA `C` 24, `Pv` 4).
+  - *A10G rerun* ([results/gpu_check_cuda0.json](../verification/results/gpu_check_cuda0.json),
+    [results/profile.out](../verification/results/profile.out)). Still race-free: relax, FGMRES and
+    the multigrid solver are bitwise repeatable, identical for 1 and 4 partitions, and identical on
+    streams and in sequence.
+    - 128³ box (ms, before → after): mean-flow sweep 11.4 → 6.5, SA sweep 2.7 → 1.1, plus the
+      factorizations once per assembly (4.7 mean flow, 0.2 SA). Relax iteration 145 → 121, FGMRES
+      198 → 174, Krylov preconditioner 57 → 28, multigrid L0 sweep 11.4 → 5.9. The V(2,2) cycle
+      with 20 coarse sweeps takes 54 ms, and an outer iteration takes 158 ms with the multigrid
+      solver and 212 ms with FGMRES + multigrid. Device memory with JFNK is 1966 B/cell (+140), and
+      2105 with JFNK + multigrid.
+    - CRM L2, 100 iterations: the call counts are unchanged (56 584 mean-flow and 88 044 SA
+      `k_line` calls), so the iteration path is the same. SA `k_line` went from 0.92 to 0.23 ms per
+      launch, but the mean-flow `k_line` only went from 2.2 to 2.0 ms and is now 72 % of the summed
+      kernel time (161 s, was ~229 s). **100 iterations now take 55.0 s (was 231.5 s): 4.2×.**
+      Most of that gain is concurrency: the summed kernel time is 2.9× the wall time, so on
+      average about three sub-block kernels run at once.
+    - *Reading:* one zebra launch takes about the same time on every sub-block (1.7–2.6 ms, while
+      the assembly varies 3×), and on the box an 8192-line colour of 128 cells takes ~3.2 ms. So a
+      launch is the serial latency of one line, ~25 µs per cell, and does not depend on the number
+      of lines. Removing the block inverse from the sweep (now in `k_factor`) barely changed this
+      latency, so the cost per cell was the four matrix-free off-line products (`visc_K` +
+      `off_vec`), which the line's thread evaluated one after the other.
+    - Other costs per iteration: 7.9 k kernel launches, two thirds of them halo `copy_direct`
+      (~2.6 µs each on the GPU; one launch per donor–receiver pair). Their host cost will matter
+      once the sweeps are short. Wall distance takes 4.4 s once at setup (`k_select`, up to 0.48 s
+      per block).
+- **Done: off-line right-hand side out of the serial line solve** (instead of storing the off-line
+  blocks, which would have cost 4 × 100 B/cell in FP32). The off-line products only read `dq_in`,
+  not the line's own solution. `k_offrhs` computes Y = rhs − Σ off-line products with one thread
+  per cell of the colour, coalesced along k. `k_line` then only substitutes (Lo, Dinv, G), and Y
+  holds its forward result as before. The two kernels form one chain on the sub-block's stream
+  (`launch_concurrent` takes lists). No memory is added, and the results are bitwise identical:
+  same operations in the same order (CPU: 2DZP plate, zebra 1 and 3 partitions, line-Jacobi,
+  FGMRES on the operator, multigrid solver, and Couette with the line axis j).
+  - *A10G rerun* ([results/gpu_check_cuda0.json](../verification/results/gpu_check_cuda0.json),
+    `--skip correct`; 128³ box). Still race-free and partition-independent; pieces this change does
+    not touch moved by about 1 % or less.
+
+    | ms | before | after | gain |
+    |---|---|---|---|
+    | mean-flow sweep, L0 | 6.47 | 5.61 | 1.15× |
+    | sweep, L1 / L2 / L3 | 2.71 / 1.46 / 0.64 | 1.20 / 0.55 / 0.36 | 2.3 / 2.7 / 1.8× |
+    | V(2,2) cycle, 20 coarse sweeps | 54.1 | 34.0 | 1.59× |
+    | outer iteration, relax / FGMRES | 121.0 / 174.1 | 118.5 / 171.7 | 1.02 / 1.01× |
+    | outer iteration, multigrid / FGMRES + multigrid | 157.7 / 211.9 | 137.1 / 191.3 | 1.15 / 1.11× |
+
+    - The expected ~2× holds on the coarse levels only. Before, one colour took 20–23 µs per cell of
+      line length on every level (serial latency). Now it takes 9–11 µs on L1–L3, while L0 (1 M cells
+      per colour) is limited by the cell throughput. Estimated traffic is ~740 B/cell per sweep, about
+      half of the L0 sweep time at 600 GB/s, so at most ~2× is left there.
+    - A relax iteration (4 sweeps) is now residuals and norms 53 ms, assemblies and factorizations
+      44 ms, sweeps 27 ms (timed apart; they add up to 5 % more than the iteration). These
+      iterations start from the free stream at low CFL, so they are a lower bound for production.
+    - **The mean-flow assembly is the next target.** It takes 27.8 ms, and 25.3 ms with FP32 inputs,
+      against 3.3 ms for the whole FP32 mean-flow residual: the cost is not FP64. Candidates: the
+      |A_Roe| blocks, built column by column for 8 blocks per cell, and the size of the unrolled
+      kernel (the boundary branches are repeated for the 6 faces). `gpu_check.py` now times the
+      assembly with Rusanov dissipation too, to tell them apart.
+    - A multigrid iteration costs 1.16× a relax iteration with 4 sweeps, so on the box it is cheaper
+      once relax needs more than ~7 mean-flow sweeps (CRM L2 takes ~13).
+    - Memory was 1974 B/cell with JFNK and 2113 with multigrid (+8): the SA-RC field `fr1` was
+      allocated in full without RC. Fixed after this run (bitwise identical results).
+  - *To do:* the L2 profile on the A10G (wall time of the 100 iterations, against 55.0 s before this
+    change; [results/profile.out](../verification/results/profile.out) predates it). L2 has a few
+    hundred lines per launch, like the coarse levels of the box, so ~2× on its mean-flow `k_line` is
+    plausible. If the halo launches then dominate, fuse each device's `copy_direct` pairs into one
+    launch. Also rerun `gpu_check.py` for the new timings (`k_offrhs` and `k_line` apart on every
+    level, Rusanov assembly), and once its `correct` section, skipped since the sweep changes.
 - Switch from relax to JFNK at a residual drop (relax is cheap and robust early; JFNK pays off
   in the final phase) and an ε/forcing-term (Eisenstat–Walker) study.
 - Krylov memory at m = 10 is 21 FP32 vec5 arrays (420 B/cell, 504 coupled): over the R5 budget of
@@ -669,6 +770,25 @@ increment below).
   - Deep convergence: the van Albada limiter plateaus near a 1e-5 drop at the shock (limiter
     freezing or a smoother limiter), and the transonic CFL ramp (`cfl_max` 200 on L1).
   - A C_L driver that adjusts α to reach the target C_L.
+  - Done: stopping on forces and moments (`rans.force_convergence`, `post/convergence.py`). Each
+    criterion is a force-monitor column, a tolerance and a window in iterations; it holds when the
+    half-range (max − min)/2 over the window is ≤ the tolerance (optionally relative to the mean
+    |value|), Flow360's definition. The run stops when all criteria hold at the same sample or on
+    the residual drop. NACA 0012 II.7: 156 instead of 356 iterations for C_L 1e-5 / C_D 1e-6; the
+    3DSSD runs stop on C_D near a 3e-6 residual drop.
+  - Done: the SA variants DPW uses, `rans.turbulence: sa-rc | sa-qcr2000 | sa-rc-qcr2000` (TMR
+    definitions). RC: f_r1 multiplies the production, c_b1 (f_r1 − f_t2) S̃ ν̃, with the steady
+    DS_ij/Dt = u·∇S_ij from Green-Gauss on the cell gradients (no difference across physical
+    boundaries), a cell field refreshed by every SA residual evaluation (so JFNK differences it);
+    negative-SA branch unchanged. QCR2000 (C_cr1 = 0.3): in the turbulent stress of the mean-flow
+    viscous flux, energy work term included; not in the approximate implicit operator. Validation
+    (verification/README.md): NACA 0012 SA-RC at α = 0/10/15° on family II.4 (C_D within 0.4 % of
+    CFL3D, SA → SA-RC changes match CFL3D's); 3DSSD SA-QCR2000 on 241×41×41 (centreline u within
+    1 %, C_D within 0.2 % of FUN3D on 481×81×81; corner vortices and diagonal profile as FUN3D and
+    the experiment). Open: the 481 duct on the GPU; C_f near the duct-wall centre.
+  - The Roe implicit operator (`jacobian: auto` with `roe_muscl`) diverges in the M = 3.9 duct
+    start-up even at CFL 2; `jacobian: rusanov` is robust there. To be understood before supersonic
+    or strongly transonic production runs.
   - Force and moment breakdown by component (wing, fuselage).
 - **Memory:** the estimate below (about 700 B/cell, about 30 M cells per A10G and 60 M per L40S) is
   too low: the R4 code measures ~1950 B/cell on the A10G (~2100 on the CPU) with JFNK and
@@ -685,21 +805,64 @@ increment below).
 
 ### R6: dual-time stepping (URANS)
 
-- BDF2 in physical time, with pseudo-time inner iterations using the R1/R4 solver (including the
-  multigrid preconditioner; the 3V/(2Δt) term only strengthens the diagonal on every level).
-- Time discretization:
-  - The physical-time source (3Qⁿ⁺¹ − 4Qⁿ + Qⁿ⁻¹)/(2Δt) is added to the FP64 residual.
-  - 3V/(2Δt) is added to the diagonal blocks.
-  - BDF1 start-up. ν̃ also uses BDF2.
-- Store Qⁿ and Qⁿ⁻¹ in FP64 (+80 B/cell).
-- Inner iterations:
-  - Stop on a residual drop (e.g. 2–3 orders) or a maximum subiteration count.
-  - Limit the pseudo-time local steps relative to Δt for stability.
-- Statistics, probes and the force monitor reuse the LES infrastructure (`k_stats`, `forces.dat`).
-- Verify:
-  - Temporal order with an isentropic convected vortex.
-  - Laminar cylinder shedding at Re = 100: St ≈ 0.165, C_D, C_L amplitude.
-  - URANS-SA OAT15A buffet onset and frequency (links to Phase 4).
+`solver.mode: urans` with a physical step `run.dt` (required) and a `rans.dual_time` block. The time
+loop is the LES one (`Solver.advance`), so statistics, `forces.dat`, output and restart are shared.
+
+**Formulation (done, `ImplicitSolver.step`)**
+- Each step solves R*(Q) = R(Q, tⁿ⁺¹) − V [c₀ (Q − Qⁿ) − c₁ (Qⁿ − Qⁿ⁻¹)] = 0 from Q = Qⁿ, with
+  c₀ = (1+2ω)/((1+ω)Δt), c₁ = ω²/((1+ω)Δt), ω = Δt/Δt_prev (BDF2 with variable steps: 3/2 and 1/2 at
+  ω = 1); BDF1 for the first step. The same for ν̃. The increment form avoids the cancellation in
+  3Qⁿ⁺¹ − 4Qⁿ + Qⁿ⁻¹.
+- The residual kernels subtract the time derivative, so norms, right-hand sides and JFNK differences
+  contain it, and the residual stays a pure function (adjoint rule 1). The operators store
+  V/Δτ + c₀V as the mass term, so the Krylov weights and the multigrid Galerkin sum need no special case.
+- The physical term is fully implicit. The limit of Δτ relative to Δt planned here is not needed; it
+  belongs to schemes that treat that term explicitly.
+- Memory: Qⁿ reuses the RK3 array, which the implicit modes allocate and did not use; Qⁿ⁻¹, ν̃ⁿ and ν̃ⁿ⁻¹
+  add 56 B/cell.
+- Restart files carry Qⁿ⁻¹, ν̃ⁿ⁻¹ and the last Δt (resumed runs are bitwise equal, also with another
+  partitioning). A steady RANS restart has none: the run starts at step 0, t = 0 with BDF1.
+- `les` and `rans` runs are bitwise unchanged.
+
+**Subiterations**
+- A step ends when both residuals have dropped by `tolerance` (1e-3) after at least 3 subiterations, or
+  are below `absolute_tolerance` (1e-8, above the ~2e-10 round-off floor of FP64), or at
+  `max_subiterations` (20). `run()` warns when steps end at the limit; `subiterations.dat` has every step.
+- **The pseudo-time CFL must be large** (`dual_time.cfl_start` 1e4, used instead of `rans.cfl_start`).
+  Δt is itself a local CFL of ~1e5 in y⁺ ≈ 1 cells, so with a CFL of 100 the pseudo-time term dominates the
+  diagonal and the subiterations stall: NACA 0012 II.7, SA, Δt = 0.05 during the start-up from the free
+  stream: not converged in 30 subiterations at CFL 100, 5 at 1e4 (FGMRES(10)).
+- **FGMRES is the solver to use.** The line relaxation converges on the laminar cylinder (6.7
+  subiterations against 3.0, 0.32 against 0.23 s/step on 128×80), but does not reach 1e-3 in 30
+  subiterations at any CFL on that SA case.
+- On the transonic NACA 0012 (M = 0.775, II.6, Δt = 0.05 c/U) GMRES(10) reduces the linear residual only to
+  ~0.65 of its value per cycle and needs 35 subiterations; GMRES(20) 13 (7.2 s/step, the cheapest) and the
+  multigrid preconditioner with m = 20 12 (9.5 s/step). C_L agrees to 6 digits between all of them.
+  On these small 2D grids multigrid does not pay off; to be repeated in 3D on the GPU.
+
+**Verification** (verification/README.md)
+- Temporal order on the isentropic vortex against SSP-RK3 on the same grid: 0.97 (BDF1), 2.00 (BDF2).
+- Unsteady SA MMS: second order in Δt for all variables, ν̃ included.
+- Cylinder at Re = 100, 256×160: St 0.1632 (about 0.164 extrapolated in grid and Δt), C_D 1.356, C_L amplitude 0.328.
+- 2DZP and NACA 0012 II.7 with large steps from the free stream reach the steady RANS forces to 1e-8.
+
+**Open**
+- URANS-SA OAT15A buffet onset and frequency (links to Phase 4): set up on the ONERA "Rizzi" grids, levels
+  1-3 (15 872, 34 816, 63 488 cells; `cases/oat15a/case.yaml`, `verification/oat15a.py`).
+  - Steady RANS-SA: C_D at α = 1.36° 0.01642, 0.01489, 0.01415 on levels 1–3; the residual drops by ~1e-9 up
+    to 2.5° on every grid (3.0° on levels 1 and 3) and stalls above, which is no proof of buffet (local time
+    steps).
+  - URANS: Δt = 0.05 c/U takes 4 subiterations on level 1 (2.5 s/step on one CPU core). Levels 2 and 3 take 20 to
+    60 h per case on the Mac, so the runs go to the GPU node (`verification/oat15a_gpu.sh`; its `check`
+    compares a URANS step on the GPU and on the CPU first). Small 2D cases use a GPU poorly (R4), so the time per step
+    decides whether it pays off.
+- The exploratory NACA 0012 run (`verification/naca0012_buffet.py`, II.6, M = 0.775, Re = 1e7, Δt = 0.05) does
+  not buffet at α = 4, 5 or 6°: the C_L range per 5 c/U falls from 4e-4–7e-3 to below 1e-5 by t ≈ 40, where the
+  runs were stopped. The grid has no refinement at the shock, so this says nothing about the onset.
+- SA-RC uses the steady DS/Dt = u·∇S (logged as a warning); ∂S/∂t would need two more stored tensors.
+- An initial guess extrapolated in time, adaptive Δt, point probes, and time averages on resolved walls
+  (`wall{b}_{face}` in `stats.npz` exists for wall-modeled faces only).
+- GPU timing and a CPU/GPU comparison of a physical step (`gpu_check.py`).
 
 ### R7: DDES
 
@@ -944,7 +1107,7 @@ test input for the R0 CGNS reader. Grid files (`*.p3dfmt`, `*.cgns`) are git-ign
 | 2DCJ coflowing jet | `cases/tmr/2DCJ/` | 3 blocks, 4 levels: 9×17 ×2 + 33×33 up to 65×129 ×2 + 257×257 (finest 129×257 ×2 + 513×513 not downloaded) | Plate C_D, u at three x-stations, u(x) at y = 0 |
 | 2DB bump-in-channel | `cases/tmr/2DB/` | 89×41, 177×81, 353×161 (705×321, 1409×641 not downloaded) | C_f at x = 0.75; Cp, C_f on the bump |
 | NACA 0012 | `cases/tmr/naca0012/` | 113×33, 225×65, 449×129, 897×257 (1793×513 optional) | C_L, C_D, Cp at α = 0°, 10°, 15° |
-| CRM wing-body | `cases/crm/` | DPW-5 common structured family: L1 (0.64M cells, 5 zones, CGNS and Plot3D; `case_l1.yaml`, fixed α, used to develop the R4 multigrid) | DPW-5/6 SA results, NTF/Ames data |
+| CRM wing-body | `cases/crm/` | DPW-5 common structured family: L1 (0.64M cells, 5 zones, CGNS and Plot3D; `DPW5_l1.yaml`, fixed α, used to develop the R4 multigrid); DPW-7 L1 `L1.T.LoQ.A300.MB5` (5.11M cells, 5 zones, CGNS, point-matched; `DPW7_l1.yaml`, DPW-5 flow settings so far; its i-reversed donor ranges are written in ascending order and reordered by the reader) | DPW-5/6 SA results, NTF/Ames data |
 
 Also useful:
 - The TMR SA MMS (R2).

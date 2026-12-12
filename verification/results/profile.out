@@ -1,0 +1,206 @@
+# case_l2.yaml
+# Profile for total cells : 2,156,544 and 100 iterations 
+Generating SQLite file profile.sqlite from profile.nsys-rep
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/nvtx_sum.py]... 
+SKIPPED: profile.sqlite does not contain NV Tools Extension (NVTX) data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/osrt_sum.py]... 
+
+ ** OS Runtime Summary (osrt_sum):
+
+ Time (%)  Total Time (ns)  Num Calls    Avg (ns)      Med (ns)     Min (ns)    Max (ns)   StdDev (ns)           Name         
+ --------  ---------------  ---------  ------------  ------------  ----------  ----------  -----------  ----------------------
+     72.5     204574001707       7483    27338500.8    10072681.0        1890   279923379   35549845.1  poll                  
+     25.5      72001241044         18  4000068946.9  4000074713.0  3999947956  4000091489      30555.2  pthread_cond_timedwait
+      0.9       2414429589        107    22564762.5        3270.0        1130   129155956   38813795.6  fclose                
+      0.3        833621623        110     7578378.4      311015.5        1450    30800114    9822263.8  fopen                 
+      0.2        648513494        521     1244747.6      636161.0        1290   260188593   11393988.4  close                 
+      0.2        529247998        599      883552.6      704282.0        2790    42013684    1850868.9  open64                
+      0.1        419100682       2492      168178.4        6680.5        1400     5489364     342488.8  stat64                
+      0.1        202727756      27792        7294.5        6510.0        2500      129702       2483.6  writev                
+      0.1        172630522        509      339156.2        3550.0        1020   134720730    6118672.0  read                  
+      0.0        105131347        712      147656.4       27655.5        1000     7901445     438060.2  ioctl                 
+      0.0         47464126      10244        4633.4        1640.0        1440     1036967      25234.9  write                 
+      0.0         21838831          1    21838831.0    21838831.0    21838831    21838831          0.0  waitpid               
+      0.0         19007916        377       50418.9        3100.0        1670     2089636     204566.4  lstat64               
+      0.0          6519959        523       12466.5        2090.0        2010     3583740     158210.0  mmap64                
+      0.0          2516804        171       14718.2       16350.0        1010       60751       6985.6  pthread_cond_signal   
+      0.0          1614600        456        3540.8        3110.0        3020       60821       3031.2  munmap                
+      0.0          1396837        904        1545.2        1570.0        1000        5350        569.1  fstat64               
+      0.0          1162362         11      105669.3       43381.0       29511      440268     144634.7  sem_timedwait         
+      0.0          1046533        196        5339.5        3590.0        3190      131942       9648.0  backtrace             
+      0.0           323625         18       17979.2        7925.5        3230      173283      39119.2  mmap                  
+      0.0           294925         37        7970.9        4640.0        3570       84492      13299.5  fread                 
+      0.0           253533          3       84511.0       79291.0       78311       95931       9902.1  pthread_create        
+      0.0           121972          1      121972.0      121972.0      121972      121972          0.0  pthread_cond_wait     
+      0.0           117732          5       23546.4        1330.0        1210      108462      47504.8  fgets                 
+      0.0            40291          7        5755.9        5280.0        2920        9310       2252.1  open                  
+      0.0            36341          6        6056.8        4310.0        3810       12980       3607.4  fopen64               
+      0.0            36201          6        6033.5        5810.0        4320        7981       1691.5  pipe2                 
+      0.0            18421          2        9210.5        9210.5        4120       14301       7199.1  socket                
+      0.0            11890          1       11890.0       11890.0       11890       11890          0.0  fflush                
+      0.0            11600          1       11600.0       11600.0       11600       11600          0.0  connect               
+      0.0             9971          1        9971.0        9971.0        9971        9971          0.0  pthread_cond_broadcast
+      0.0             8340          2        4170.0        4170.0        1060        7280       4398.2  close_range           
+      0.0             7610          1        7610.0        7610.0        7610        7610          0.0  fputs_unlocked        
+      0.0             5291          2        2645.5        2645.5        1781        3510       1222.6  fwrite                
+      0.0             4700          4        1175.0        1190.0        1060        1260         83.9  fcntl                 
+      0.0             3830          1        3830.0        3830.0        3830        3830          0.0  fileno                
+      0.0             3500          2        1750.0        1750.0        1360        2140        551.5  sigaction             
+      0.0             2280          1        2280.0        2280.0        2280        2280          0.0  bind                  
+      0.0             1390          1        1390.0        1390.0        1390        1390          0.0  pthread_mutex_lock    
+      0.0             1000          1        1000.0        1000.0        1000        1000          0.0  fcntl64               
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/cuda_api_sum.py]... 
+
+ ** CUDA API Summary (cuda_api_sum):
+
+ Time (%)  Total Time (ns)  Num Calls   Avg (ns)   Med (ns)  Min (ns)  Max (ns)   StdDev (ns)              Name            
+ --------  ---------------  ---------  ----------  --------  --------  ---------  -----------  ----------------------------
+     77.1      19753922008      67910    290883.8    7570.0      5620  476271077    5066698.3  cudaMemcpyAsync             
+     19.8       5082228228     787394      6454.5    6111.0      4990    2492002       3689.8  cuLaunchKernel              
+      1.4        350090697         35  10002591.3  299365.0    250684  148554416   29660865.2  cuModuleLoadDataEx          
+      0.5        128065333     116397      1100.2     910.0       730      59841        776.6  cuStreamWaitEvent           
+      0.4        111701080     108384      1030.6     820.0       770      26370        764.5  cuEventRecordWithFlags      
+      0.3         89201733      12695      7026.5    7070.0      4150     593830       5752.2  cudaMemsetAsync             
+      0.2         39798980       5255      7573.5    4060.0      1150    8961083     124289.8  cudaMallocAsync_v11020      
+      0.1         17535999       8013      2188.4    2120.0      1540      38421       1207.6  cuEventRecord               
+      0.1         17282364       5254      3289.4    3650.0      1150      28811       1681.9  cudaFreeAsync_v11020        
+      0.0          9056655        596     15195.7   12715.0      4850     413367      24192.6  cudaLaunchKernel            
+      0.0          4516296       5255       859.4     930.0       410      26611        575.3  cudaStreamIsCapturing_v10000
+      0.0           697432          4    174358.0  165183.0    108142     258924      62884.7  cuLibraryLoadData           
+      0.0           333394          9     37043.8    3840.0      2970     248354      80269.6  cuStreamCreateWithPriority  
+      0.0           251703        596       422.3     410.0       170       1021         95.9  cuKernelGetName             
+      0.0           120411        474       254.0     200.0       140       5130        248.1  cuGetProcAddress_v2         
+      0.0            15990         17       940.6     520.0       340       5260       1183.2  cuLibraryGetKernel          
+      0.0            10341         18       574.5     455.0       340       1401        310.8  cuEventCreate               
+      0.0             6251          5      1250.2     480.0       230       3891       1522.0  cuCtxSetCurrent             
+      0.0             1540          1      1540.0    1540.0      1540       1540          0.0  cuInit                      
+      0.0              970          1       970.0     970.0       970        970          0.0  cudaStreamGetId_v12000      
+      0.0              300          1       300.0     300.0       300        300          0.0  cuModuleGetLoadingMode      
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/cuda_gpu_kern_sum.py]... 
+
+ ** CUDA GPU Kernel Summary (cuda_gpu_kern_sum):
+
+ Time (%)  Total Time (ns)  Instances   Avg (ns)     Med (ns)    Min (ns)  Max (ns)   StdDev (ns)                                                  Name                                                
+ --------  ---------------  ---------  -----------  -----------  --------  ---------  -----------  ----------------------------------------------------------------------------------------------------
+     71.6     115314595075      56584    2037936.4    2047133.5   1712414    2601024     158368.0  implicit_kernels__locals__k_line_29f82a24_cuda_kernel_forward                                       
+     12.5      20144960604      88044     228805.6     226240.0    217984     286144       9660.5  sa_kernels__locals__k_line_fb7efc3b_cuda_kernel_forward                                             
+      3.8       6060454801       2200    2754752.2    2718413.0   1689856    4523930     725520.3  implicit_kernels__locals__k_factor_4e24079c_cuda_kernel_forward                                     
+      2.8       4444934198         22  202042463.5  179859714.5  65716091  476146397  107104523.6  _wd_kernels__locals__k_select_e0001ae0_cuda_kernel_forward                                          
+      2.1       3358995997       2200    1526816.4    1327873.0    741407    2473696     599561.2  implicit_kernels__locals__k_assemble_d77a4f1d_cuda_kernel_forward                                   
+      1.6       2558865719       6600     387706.9     332544.0    198848     778144     143905.7  make_kernels__locals__k_flux_53ea4eac_cuda_kernel_forward                                           
+      1.5       2367742191       2200    1076246.5     939983.0    565248    1695967     399286.1  sa_kernels__locals__k_residual_003f14e1_cuda_kernel_forward                                         
+      0.9       1455729830       2200     661695.4     578223.5    345280    1052992     244860.6  sa_kernels__locals__k_assemble_650b570f_cuda_kernel_forward                                         
+      0.7       1071906312      21692      49414.8      49152.0     47776      59200       1283.8  reduction_kernels__locals__k_maxdiff5_715a5474_cuda_kernel_forward                                  
+      0.5        777199395     296148       2624.4       2592.0      2304       3744        171.7  _kernels__locals__copy_direct_c6e78655_cuda_kernel_forward                                          
+      0.4        588305548       2200     267411.6     262432.0    261536     586976      29268.0  reduction_kernels__locals__k_sumsq5_20939882_cuda_kernel_forward                                    
+      0.3        563509684      37422      15058.2      14272.0     12736      35136       2467.1  reduction_kernels__locals__k_maxdiff1_00211b31_cuda_kernel_forward                                  
+      0.3        531388904     190328       2792.0       2752.0      2432       4288        219.6  _kernels__locals__copy_direct_b3e7c82d_cuda_kernel_forward                                          
+      0.3        444767600       2200     202167.1     176048.0     71808     335743      75638.7  sa_kernels__locals__k_factor_225c243b_cuda_kernel_forward                                           
+      0.2        390385591       2200     177448.0     148192.0     89600     349472      72740.0  make_kernels__locals__k_gradients_c8c94b0f_cuda_kernel_forward                                      
+      0.1        197038415       2200      89562.9      80864.0     41728     140064      33136.2  sa_kernels__locals__k_mut_50c8948e_cuda_kernel_forward                                              
+      0.1        157430581       5400      29153.8      12384.0      9344      57888      21443.7  make_kernels__locals__k_bc_a9c5986d_cuda_kernel_forward                                             
+      0.1        124586348       2200      56630.2      56608.0     55456      58272        444.5  reduction_kernels__locals__k_sumsq1_b76c2378_cuda_kernel_forward                                    
+      0.1        117536174       2200      53425.5      43136.0     20640     100224      27125.1  make_kernels__locals__k_residual_4cb0afe3_cuda_kernel_forward                                       
+      0.0         63368655       5400      11734.9      11392.0     10432      14304        915.0  sa_kernels__locals__k_ghost_9e462b6d_cuda_kernel_forward                                            
+      0.0         62693459      22200       2824.0       3008.0      1920       4960        542.2  _kernels__locals__copy_direct_85b85be5_cuda_kernel_forward                                          
+      0.0         61491853       2200      27950.8      25440.0     16576      41216       8144.7  implicit_kernels__locals__k_update_56b2145f_cuda_kernel_forward                                     
+      0.0         51860034      22200       2336.0       2368.0      1887       3712        324.6  _kernels__locals__copy_direct_131b0ae2_cuda_kernel_forward                                          
+      0.0         48784603       2200      22174.8      19008.0     11616      38560       8404.7  make_kernels__locals__k_prim_3f17522c_cuda_kernel_forward                                           
+      0.0         32938024       2200      14971.8      12896.0      7136      25184       5991.8  mixed_kernels__locals__k_rhs_b1ae95da_cuda_kernel_forward                                           
+      0.0         13130581       2200       5968.4       5376.0      3456      10368       1750.6  check_kernels__locals__k_bad5_32da4a76_cuda_kernel_forward                                          
+      0.0         12938902       2200       5881.3       5504.0      3456       9408       1832.4  sa_kernels__locals__k_update_2cff329c_cuda_kernel_forward                                           
+      0.0          6408378       2200       2912.9       2720.0      2176       3904        544.6  check_kernels__locals__k_bad1_38729ec8_cuda_kernel_forward                                          
+      0.0          6132797        528      11615.1      11648.0     10112      12960        481.1  array_copy_3d_kernel(void *, const void *, wp::vec_t<(unsigned int)3, unsigned long>, wp::vec_t<(un…
+      0.0          1556448         22      70747.6      64208.0     33536     110656      26404.5  _metric_kernels__locals__cells_7cf41b8f_cuda_kernel_forward                                         
+      0.0          1535232         22      69783.3      63344.0     33568     110144      25755.5  _store_kernels__locals__gcl_k_a1add14a_cuda_kernel_forward                                          
+      0.0          1447520         22      65796.4      59408.0     30688     107776      25500.4  _wd_kernels__locals__k_distance_3ee5e774_cuda_kernel_forward                                        
+      0.0           499264         22      22693.8      18768.0     13088      37536       9053.4  _metric_kernels__locals__face_i_7a8435b7_cuda_kernel_forward                                        
+      0.0           492000         22      22363.6      18880.0     11968      37408       9021.8  _metric_kernels__locals__face_j_0cd13b61_cuda_kernel_forward                                        
+      0.0           489632         22      22256.0      19184.0     10112      37760       9551.8  _metric_kernels__locals__face_k_a9418f55_cuda_kernel_forward                                        
+      0.0           439872         22      19994.2      19232.0      9952      30112       6659.6  _wd_kernels__locals__k_centroids_66b94a06_cuda_kernel_forward                                       
+      0.0           258240          1     258240.0     258240.0    258240     258240          0.0  wp::build_hierarchy(int, int *, const int *, const unsigned long *, int *, const int *, volatile in…
+      0.0            73664          8       9208.0       8384.0      7392      11968       2036.4  void cub::_V_300403_SM_750_800_860_890_900_1000_1200_1210::detail::radix_sort::DeviceRadixSortOnesw…
+      0.0            50176         22       2280.7       2000.0      1312       3680        804.8  void memtile_value_kernel<long>(T1 *, T1, unsigned long)                                            
+      0.0            36512         22       1659.6       1472.0      1280       2400        397.4  void memtile_value_kernel<int>(T1 *, T1, unsigned long)                                             
+      0.0             9312          1       9312.0       9312.0      9312       9312          0.0  wp::mark_packed_leaf_nodes(int, const int *, const int *, const int *, const unsigned long *, wp::B…
+      0.0             6080          1       6080.0       6080.0      6080       6080          0.0  wp::compute_total_bounds(const wp::vec_t<(unsigned int)3, float> *, const wp::vec_t<(unsigned int)3…
+      0.0             5760          1       5760.0       5760.0      5760       5760          0.0  wp::build_leaves(const wp::vec_t<(unsigned int)3, float> *, const wp::vec_t<(unsigned int)3, float>…
+      0.0             5152          1       5152.0       5152.0      5152       5152          0.0  void cub::_V_300403_SM_750_800_860_890_900_1000_1200_1210::detail::radix_sort::DeviceRadixSortHisto…
+      0.0             4320          1       4320.0       4320.0      4320       4320          0.0  wp::compute_mesh_edge_lengths(int, const wp::vec_t<(unsigned int)3, float> *, const int *, float *) 
+      0.0             3616          1       3616.0       3616.0      3616       3616          0.0  void cub::_V_300403_SM_750_800_860_890_900_1000_1200_1210::detail::scan::DeviceScanKernel<cub::_V_3…
+      0.0             2592          1       2592.0       2592.0      2592       2592          0.0  wp::compute_triangle_bounds(int, const wp::vec_t<(unsigned int)3, float> *, const int *, wp::vec_t<…
+      0.0             2464          1       2464.0       2464.0      2464       2464          0.0  wp::compute_morton_codes(const wp::vec_t<(unsigned int)3, float> *, const wp::vec_t<(unsigned int)3…
+      0.0             2464          2       1232.0       1232.0      1056       1408        248.9  wp::memset_kernel(int *, int, unsigned long)                                                        
+      0.0             1696          1       1696.0       1696.0      1696       1696          0.0  wp::compute_key_deltas(const unsigned long *, int *, int)                                           
+      0.0             1632          1       1632.0       1632.0      1632       1632          0.0  void cub::_V_300403_SM_750_800_860_890_900_1000_1200_1210::detail::scan::DeviceScanInitKernel<cub::…
+      0.0             1536          1       1536.0       1536.0      1536       1536          0.0  void cub::_V_300403_SM_750_800_860_890_900_1000_1200_1210::detail::radix_sort::DeviceRadixSortExclu…
+      0.0             1344          1       1344.0       1344.0      1344       1344          0.0  wp::compute_total_inv_edges(const wp::vec_t<(unsigned int)3, float> *, const wp::vec_t<(unsigned in…
+      0.0             1280          1       1280.0       1280.0      1280       1280          0.0  wp::compute_average_mesh_edge_length(int, float *, wp::Mesh *)                                      
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/cuda_gpu_mem_time_sum.py]... 
+
+ ** CUDA GPU MemOps Summary (by Time) (cuda_gpu_mem_time_sum):
+
+ Time (%)  Total Time (ns)  Count  Avg (ns)  Med (ns)  Min (ns)  Max (ns)  StdDev (ns)            Operation           
+ --------  ---------------  -----  --------  --------  --------  --------  -----------  ------------------------------
+     71.4        417860165  59115    7068.6    4352.0      1504    287839       6033.9  [CUDA memcpy Device-to-Device]
+     17.0         99370412   8013   12401.1    1888.0      1056   4118940     131968.1  [CUDA memcpy Device-to-Host]  
+      7.9         46146535  12695    3635.0    2016.0       384     45472       4032.9  [CUDA memset]                 
+      3.7         21776892    782   27847.7    1984.0       416    670144      91788.5  [CUDA memcpy Host-to-Device]  
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/cuda_gpu_mem_size_sum.py]... 
+
+ ** CUDA GPU MemOps Summary (by Size) (cuda_gpu_mem_size_sum):
+
+ Total (MB)  Count  Avg (MB)  Med (MB)  Min (MB)  Max (MB)  StdDev (MB)            Operation           
+ ----------  -----  --------  --------  --------  --------  -----------  ------------------------------
+  74634.107  59115     1.263     0.822     0.238     4.256        1.186  [CUDA memcpy Device-to-Device]
+  16950.593  12695     1.335     0.664     0.000    21.280        1.833  [CUDA memset]                 
+    600.247   8013     0.075     0.009     0.000     8.512        0.463  [CUDA memcpy Device-to-Host]  
+    276.380    782     0.353     0.012     0.000     8.512        1.200  [CUDA memcpy Host-to-Device]  
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/openmp_sum.py]... 
+SKIPPED: profile.sqlite does not contain OpenMP event data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/opengl_khr_range_sum.py]... 
+SKIPPED: profile.sqlite does not contain KHR Extension (KHR_DEBUG) data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/opengl_khr_gpu_range_sum.py]... 
+SKIPPED: profile.sqlite does not contain GPU KHR Extension (KHR_DEBUG) data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/vulkan_marker_sum.py]... 
+SKIPPED: profile.sqlite does not contain Vulkan Debug Extension (Vulkan Debug Util) data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/vulkan_gpu_marker_sum.py]... 
+SKIPPED: profile.sqlite does not contain GPU Vulkan Debug Extension (GPU Vulkan Debug markers) data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/dx11_pix_sum.py]... 
+SKIPPED: profile.sqlite does not contain DX11 CPU debug markers.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/dx12_gpu_marker_sum.py]... 
+SKIPPED: profile.sqlite does not contain DX12 GPU debug markers.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/dx12_pix_sum.py]... 
+SKIPPED: profile.sqlite does not contain DX12 CPU debug markers.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/wddm_queue_sum.py]... 
+SKIPPED: profile.sqlite does not contain WDDM context data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/um_sum.py]... 
+SKIPPED: profile.sqlite does not contain CUDA Unified Memory CPU page faults data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/um_total_sum.py]... 
+SKIPPED: profile.sqlite does not contain CUDA Unified Memory CPU page faults data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/um_cpu_page_faults_sum.py]... 
+SKIPPED: profile.sqlite does not contain CUDA Unified Memory CPU page faults data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/openacc_sum.py]... 
+SKIPPED: profile.sqlite does not contain OpenACC event data.
+
+Processing [profile.sqlite] with [/opt/nvidia/nsight-systems/2025.6.3/host-linux-x64/reports/syscall_sum.py]... 
+SKIPPED: profile.sqlite does not contain syscall data.
+

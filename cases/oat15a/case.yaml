@@ -1,0 +1,39 @@
+# OAT15A supercritical airfoil, transonic shock buffet (Jacquin et al., AIAA J. 47(9), 2009; DPW-8/AePW-4
+# buffet working group, test case 1): M = 0.73, Re_c = 3e6, T0 = 300 K, c = 0.23 m. Experimental onset
+# near 3.5 deg. Grid: ONERA "Rizzi" structured family (*.cgns, git-ignored), coordinates in
+# mm, x streamwise, z up, one cell of 0.1 c in span, blunt trailing edge (0.5 % c), far field at 5e4 c.
+#
+# This file is the URANS run from a steady RANS start: set run.restart_file to the
+# restart_final.npz of a steady run (solver.mode: rans, rans.cfl_max: 200). verification/oat15a.py does both steps,
+# for any grid level and angle of attack, and evaluates the buffet statistics.
+grid:
+  file: OAT15A_Rizzi_3.cgns     # 1: 15872, 2: 34816, 3: 63488 cells
+  format: cgns
+flow:
+  mach: 0.73
+  reynolds: 3.0e+6
+  temperature: 271.1            # static, from T0 = 300 K
+  ref_length: 230.0             # chord [mm]
+  beta: 3.5                     # angle of attack [deg] in the x-z plane
+  lift_axis: z
+  ref_area: 0.1                 # chord x span (1 cell of 23 mm)
+  moment_center: [0.25, 0.0, 0.0]
+sgs: {model: none}
+wall_model: {type: none}
+numerics:
+  flux: roe_muscl
+  limiter: van_albada
+solver: {mode: urans}
+rans:
+  turbulence: sa
+  # the steady start needs cfl_max: 200 (forming shock); not here, it also caps the pseudo-time CFL of
+  # the subiterations (rans.dual_time.cfl_start, 1e4)
+  linear_solver: fgmres
+  krylov_restart: 20
+boundaries:
+  - {patches: [Wall], type: wall}
+  - {patches: [Symmetry], type: slip}
+  - {patches: [Farfield], type: farfield}
+run: {dt: 0.05, t_end: 200.0, log_every: 1}   # c/U; a buffet period is about 15
+output: {dir: out}
+parallel: {devices: auto, partitions: auto}   # far too small to split: CUDA_VISIBLE_DEVICES=0 on a multi-GPU node

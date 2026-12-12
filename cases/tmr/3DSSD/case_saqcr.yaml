@@ -1,0 +1,42 @@
+# NASA TMR 3D supersonic square duct (3DSSD), SA-QCR2000 validation (Davis & Gessner 1989).
+# M = 3.9, Re = 508 000 per duct width D (grid units: D = 1), T_ref = 520 R (288.9 K), Sutherland
+# S = 198.6 R, Pr 0.72, Pr_t 0.9, nut_inf = 3 nu_inf. Quarter duct 0 <= y, z <= 0.5, 0 <= x <= 52.
+# BCs as in the TMR CGNS files: supersonic inflow (free stream) at imin, extrapolation at imax,
+# adiabatic walls jmin/kmin (y = 0, z = 0), symmetry jmax/kmax. Grids duct_{241_41_41,481_81_81,
+# 961_161_161}.cgns are git-ignored (TMR 3dsqduct_grids.html); 481x81x81 is the validation grid.
+# Comparison with FUN3D and the experiment: verification/sa_duct.py (also writes this setup).
+# Stops when C_D (quarter-duct wall drag over q_inf D^2) changes by < 2e-6 (half-range) over 100 iterations.
+grid:
+  file: duct_481_81_81.cgns
+  format: cgns
+
+flow: {mach: 3.9, reynolds: 508000.0, temperature: 288.8889, ref_length: 1.0, ref_area: 1.0}
+gas: {sutherland_s: 110.3333}
+
+numerics: {precision: float32, flux: roe_muscl}
+
+sgs: {model: none}
+wall_model: {type: none}
+
+solver: {mode: rans}
+rans:
+  turbulence: sa-qcr2000
+  max_iterations: 3000
+  tolerance: 1.0e-10
+  # the Roe implicit operator diverges in the M = 3.9 impulsive start; the Rusanov one is robust
+  jacobian: rusanov
+  force_convergence:
+    every: 5
+    criteria:
+      - {field: CD, tolerance: 2.0e-6, window: 100}
+
+boundaries:
+  - {faces: [imin], type: inflow}
+  - {faces: [imax], type: extrapolate}
+  - {faces: [jmin, kmin], type: wall, thermal: adiabatic}
+  - {faces: [jmax, kmax], type: slip}
+
+init: {type: freestream}
+run: {log_every: 50}
+parallel: {devices: auto, partitions: auto}
+output: {dir: out, fields: [rho, u, v, w, p, T, mach, nut, mut]}

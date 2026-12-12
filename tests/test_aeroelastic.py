@@ -143,7 +143,7 @@ def test_crm_l1_file_blocks_round_trip():
     from wmles_wrap.io.cgns import read_cgns
     from wmles_wrap.solver import Solver
 
-    d = yaml.safe_load((path / "case_l1.yaml").read_text())
+    d = yaml.safe_load((path / "DPW5_l1.yaml").read_text())
     d["rans"]["turbulence"] = "none"
     s = Solver(config_from_dict(d, case_dir=path))
     ref, _, _ = read_cgns(path / "L1.T.rev01.cgns")

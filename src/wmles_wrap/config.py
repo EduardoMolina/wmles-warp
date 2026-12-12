@@ -194,7 +194,9 @@ class ParallelCfg:
 
 @dataclass
 class SolverCfg:
-    mode: str = "les"  # les: explicit SSP-RK3 | rans: steady, implicit pseudo-time (docs/plan_rans.md)
+    # les: explicit SSP-RK3 | rans: steady, implicit pseudo-time | urans: time-accurate, implicit
+    # dual-time stepping with the physical step run.dt (docs/plan_rans.md)
+    mode: str = "les"
 
 
 @dataclass
@@ -219,10 +221,59 @@ class MultigridCfg:
 
 
 @dataclass
-class RansCfg:
-    """Steady implicit solver (solver.mode: rans). The residual precision is numerics.precision."""
+class ForceCriterionCfg:
+    """One force/moment stopping criterion (rans.force_convergence): satisfied when the half-range
+    (max - min) / 2 of ``field`` over the last ``window`` iterations is <= ``tolerance`` (divided
+    by the window's mean |field| with ``relative``)."""
 
-    turbulence: str = "none"  # none: laminar | sa: negative Spalart-Allmaras (numerics/sa.py)
+    field: str = "CL"  # a force-monitor column (Solver.FORCE_COLUMNS: Fx .. CMz)
+    tolerance: float = 1.0e-5
+    window: int = 200  # iterations
+    relative: bool = False
+
+
+@dataclass
+class ForceConvergenceCfg:
+    """Stop the steady iterations once every criterion holds at the same iteration (or when the
+    residual has dropped by rans.tolerance, whichever comes first)."""
+
+    criteria: list[ForceCriterionCfg] = field(default_factory=list)
+    every: int = 1  # force sample interval (iterations); every sample is a row of forces.dat
+
+
+@dataclass
+class DualTimeCfg:
+    """Physical time stepping of solver.mode: urans (ImplicitSolver.step). Every step of size run.dt
+    solves the BDF equations with pseudo-time subiterations (rans.linear_solver and the other rans settings)."""
+
+    scheme: str = "bdf2"  # bdf2 (variable step, BDF1 start-up) | bdf1
+    # a step ends when the unsteady residual (mean flow, and nu tilde with SA) has dropped by
+    # ``tolerance`` since its first subiteration, or is below ``absolute_tolerance`` (rms of dQ/dt
+    # in free-stream units: flows that are already steady), or after max_subiterations. The defaults
+    # keep the iteration error within a few percent of the BDF2 error (verification/vortex.py; steps
+    # that stop after 2 subiterations, as at small dt even with a 1e-3 drop, reach half of it)
+    tolerance: float = 1.0e-3
+    absolute_tolerance: float = 1.0e-8
+    min_subiterations: int = 3
+    max_subiterations: int = 20
+    # pseudo-time CFL of the first subiteration of every step, in place of rans.cfl_start (the ramp
+    # restarts every step; capped by rans.cfl_max). The physical step is itself a local CFL of ~1e5 in
+    # the cells of a resolved boundary layer, so a smaller pseudo-time CFL dominates the diagonal and
+    # stalls the subiterations (NACA 0012, SA: 30 are not enough with 100, 5 are with 1e4 and fgmres)
+    cfl_start: float = 1.0e4
+
+
+SA_TURBULENCE = ("sa", "sa-rc", "sa-qcr2000", "sa-rc-qcr2000")
+
+
+@dataclass
+class RansCfg:
+    """Implicit solver (solver.mode: rans and urans). The residual precision is numerics.precision."""
+
+    # none: laminar | sa: negative Spalart-Allmaras (numerics/sa.py), with the TMR corrections
+    # -rc (Spalart-Shur rotation/curvature, f_r1 on the production) and/or -qcr2000 (quadratic
+    # constitutive relation, C_cr1 = 0.3, in the turbulent stress): sa-rc, sa-qcr2000, sa-rc-qcr2000
+    turbulence: str = "none"
     nut_inf_ratio: float = 3.0  # free-stream nu tilde / nu (NASA TMR: 3)
     smoother: str = "zebra"  # zebra (red-black line Gauss-Seidel) | line_jacobi
     # linear sweeps per outer iteration: stop when max|dQ_new - dQ_old| <= sweep_tolerance max|dQ|
@@ -233,6 +284,9 @@ class RansCfg:
     min_sweeps: int = 4
     sweep_tolerance: float = 0.02
     solve_precision: str = "float32"  # precision of the linear relaxation (Jacobian blocks, dQ)
+    # CUDA streams over which the line kernels of the sub-blocks on one GPU run concurrently (a
+    # sub-block has too few lines to fill a GPU); 1: one after the other. Results do not depend on it
+    line_streams: int = 8
     cfl_start: float = 5.0
     cfl_max: float = 1.0e4
     ser_exponent: float = 1.0  # CFL = cfl_start * (res0 / res)^ser_exponent, capped by cfl_max
@@ -265,6 +319,8 @@ class RansCfg:
     fd_epsilon: float = 1.0e-7  # jfnk: largest perturbation of Q relative to the free-stream scales
     krylov_stall: float = 0.99  # a cycle with less drop takes the preconditioner (defect-correction) step
     multigrid: MultigridCfg = field(default_factory=MultigridCfg)
+    force_convergence: ForceConvergenceCfg = field(default_factory=ForceConvergenceCfg)
+    dual_time: DualTimeCfg = field(default_factory=DualTimeCfg)  # solver.mode: urans
 
 
 @dataclass
@@ -334,6 +390,8 @@ class AeroelasticCfg:
     tolerance: float = 1.0e-4  # max |u_new - u| / max |u_new| (translations)
 
 
+# force monitor columns (Solver.force_coefficients, forces.dat)
+FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
 VOLUME_FIELDS = ("rho", "u", "v", "w", "p", "T", "mach", "wall_distance", "nut", "mut")
 SURFACE_FIELDS = ("yplus", "cf", "cp", "ch", "p", "T", "q")
 
@@ -357,7 +415,7 @@ def volume_fields(cfg: "CaseConfig") -> list[str]:
     if cfg.output.fields is not None:
         return list(cfg.output.fields)
     base = ["rho", "u", "v", "w", "p", "T", "mach"]
-    return base + ["mut"] if cfg.solver.mode == "rans" and cfg.rans.turbulence != "none" else base
+    return base + ["mut"] if cfg.implicit and cfg.rans.turbulence != "none" else base
 
 
 @dataclass
@@ -380,6 +438,11 @@ class CaseConfig:
     deform: DeformCfg | None = None
     aeroelastic: AeroelasticCfg | None = None
     case_dir: Path = field(default_factory=Path.cwd)
+
+    @property
+    def implicit(self) -> bool:
+        """The implicit solver runs the case: steady (rans) or dual-time (urans)."""
+        return self.solver.mode in ("rans", "urans")
 
     # ---- derived nondimensional constants -------------------------------------------
     @property
@@ -526,8 +589,8 @@ def _validate(cfg: CaseConfig) -> None:
     for i, p in enumerate(cfg.periodic):
         if len(p.translation) != 3:
             raise ConfigError(f"periodic[{i}].translation must have 3 components")
-    choice(cfg.solver.mode, ("les", "rans"), "solver.mode")
-    choice(cfg.rans.turbulence, ("none", "sa"), "rans.turbulence")
+    choice(cfg.solver.mode, ("les", "rans", "urans"), "solver.mode")
+    choice(cfg.rans.turbulence, ("none",) + SA_TURBULENCE, "rans.turbulence")
     if cfg.rans.nut_inf_ratio < 0:
         raise ConfigError("rans.nut_inf_ratio must be >= 0")
     choice(cfg.rans.smoother, ("zebra", "line_jacobi"), "rans.smoother")
@@ -537,6 +600,8 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("rans: need 1 <= min_sweeps <= sweeps and max_iterations >= 0")
     if cfg.rans.sweep_tolerance < 0:
         raise ConfigError("rans.sweep_tolerance must be >= 0")
+    if cfg.rans.line_streams < 1:
+        raise ConfigError("rans.line_streams must be >= 1")
     if not 0 < cfg.rans.cfl_start <= cfg.rans.cfl_max:
         raise ConfigError("rans: need 0 < cfl_start <= cfl_max")
     if cfg.rans.jacobian_entropy_fix < 0 or cfg.rans.jacobian_entropy_fix_linear < 0:
@@ -565,15 +630,37 @@ def _validate(cfg: CaseConfig) -> None:
         raise ConfigError("rans.multigrid: need levels >= 0 and min_cells >= 1")
     if not 0 < cfg.rans.relax_limit < 1:
         raise ConfigError("rans.relax_limit must be in (0, 1)")
-    if cfg.rans.turbulence != "none" and cfg.solver.mode != "rans":
-        raise ConfigError("rans.turbulence needs solver.mode: rans")
-    if cfg.solver.mode == "rans":
+    if cfg.rans.turbulence != "none" and not cfg.implicit:
+        raise ConfigError("rans.turbulence needs solver.mode: rans or urans")
+    dual = cfg.rans.dual_time
+    choice(dual.scheme, ("bdf1", "bdf2"), "rans.dual_time.scheme")
+    if not 0 < dual.tolerance < 1 or dual.absolute_tolerance < 0:
+        raise ConfigError("rans.dual_time: need 0 < tolerance < 1 and absolute_tolerance >= 0")
+    if dual.cfl_start <= 0:
+        raise ConfigError("rans.dual_time.cfl_start must be > 0")
+    if not 1 <= dual.min_subiterations <= dual.max_subiterations:
+        raise ConfigError("rans.dual_time: need 1 <= min_subiterations <= max_subiterations")
+    if cfg.solver.mode == "urans" and (cfg.run.dt is None or cfg.run.dt <= 0):
+        raise ConfigError("solver.mode: urans needs a physical time step run.dt > 0")
+    fc = cfg.rans.force_convergence
+    if fc.criteria and cfg.solver.mode != "rans":
+        raise ConfigError("rans.force_convergence needs solver.mode: rans (steady)")
+    if fc.every < 1:
+        raise ConfigError("rans.force_convergence.every must be >= 1")
+    for i, c in enumerate(fc.criteria):
+        choice(c.field, FORCE_COLUMNS, f"rans.force_convergence.criteria[{i}].field")
+        if c.tolerance <= 0 or c.window < 1:
+            raise ConfigError(f"rans.force_convergence.criteria[{i}]: need tolerance > 0 and window >= 1")
+        if c.field.startswith("C") and cfg.flow.ref_area is None:
+            raise ConfigError(f"rans.force_convergence.criteria[{i}]: coefficient {c.field} needs flow.ref_area")
+    if cfg.implicit:
+        mode = f"solver.mode: {cfg.solver.mode}"
         if cfg.sgs.model != "none":
-            raise ConfigError("solver.mode: rans needs sgs.model: none")
+            raise ConfigError(f"{mode} needs sgs.model: none")
         if cfg.wall_model.type != "none":
-            raise ConfigError("solver.mode: rans needs wall_model.type: none (wall_modeled faces are no-slip walls)")
+            raise ConfigError(f"{mode} needs wall_model.type: none (wall_modeled faces are no-slip walls)")
         if cfg.forcing.type == "constant_mass_flux":
-            raise ConfigError("solver.mode: rans does not support forcing.type: constant_mass_flux")
+            raise ConfigError(f"{mode} does not support forcing.type: constant_mass_flux")
     if cfg.flow.ref_area is not None and cfg.flow.ref_area <= 0:
         raise ConfigError("flow.ref_area must be positive")
     choice(cfg.flow.lift_axis, ("y", "z"), "flow.lift_axis")

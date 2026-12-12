@@ -11,7 +11,8 @@
 3. timing   : the pieces of an outer iteration and of the multigrid levels, a multigrid cycle and
               outer iterations with it (linear solver, FGMRES preconditioner) on an n^3 box, FP64
               residual / FP32 solve, and the line sweeps again with an FP32 residual (W and metrics
-              then need no FP64 -> FP32 conversion inside the sweeps).
+              then need no FP64 -> FP32 conversion inside the sweeps). The two kernels of a line
+              sweep are timed apart on every level, and the assembly also with Rusanov dissipation.
 4. memory   : device memory in use per cell.
 
     PYTHONPATH=src python verification/gpu_check.py                      # on the GPU node (cuda:0)
@@ -45,6 +46,7 @@ from wmles_wrap.io.plot3d import write_plot3d  # noqa: E402
 from wmles_wrap.numerics.implicit import ImplicitSolver, sweep_converged  # noqa: E402
 from wmles_wrap.numerics.multigrid import Multigrid  # noqa: E402
 from wmles_wrap.parallel.devices import init_warp  # noqa: E402
+from wmles_wrap.parallel.streams import launch_concurrent  # noqa: E402
 from wmles_wrap.solver import Solver  # noqa: E402
 
 LX, LY, LZ = 2.0, 1.0, 1.0
@@ -227,6 +229,25 @@ def _apply(op, out):
                           op.jc, L.D, L.Lo, L.Up, L.dq], outputs=[out[sid]], device=d.sub.device)
 
 
+def _half_sweep(op, part: int) -> None:
+    """Only k_offrhs (part 0: one thread per cell) or k_line (part 1: one thread per line) of a line
+    sweep, both colours, without the halo exchange. k_line alone overwrites Y with its forward result,
+    so the values are meaningless (the timing does not depend on them): reassemble afterwards."""
+    for color in (0, 1) if op.cfg.smoother == "zebra" else (-1,):
+        launch_concurrent([chain[part] for chain in op.sweep_launches(color)], op.cfg.line_streams)
+
+
+def _time_assembly(T, imp) -> None:
+    """Mean-flow assembly with the Roe operator, and with the Rusanov dissipation in the same kernel:
+    the difference is the cost of the |A_Roe| blocks, the rest is everything else in the kernel."""
+    T("assemble line blocks (mean flow)", lambda: imp.assemble(100.0))
+    jc = imp.jc
+    imp.jc = type(jc)(0.0, *list(jc)[1:])
+    T("assemble, Rusanov dissipation", lambda: imp.assemble(100.0))
+    imp.jc = jc
+    imp.assemble(100.0)
+
+
 def _krylov_bytes(kr) -> int:
     return sum(a.capacity for w in kr.ws.values() for a in w.values() if isinstance(a, wp.array))
 
@@ -246,7 +267,7 @@ def _timing_fp64(tmp: Path, device: str, n: int, reps: int) -> tuple[dict, dict,
     T("residual (mean flow, ghosts)", lambda: I.rhs(0.0, 0))
     T("residual (SA)", turb.residual)
     T("residual norms (mean flow + SA)", lambda: (I.residual_norms(), turb.residual_norm()))
-    T("assemble line blocks (mean flow)", lambda: imp.assemble(100.0))
+    _time_assembly(T, imp)
     T("assemble line blocks (SA)", lambda: turb.assemble(100.0))
     T("line factorization (mean flow)", imp.factor)
     T("line factorization (SA)", lambda: turb.factor(cfg.line_streams))
@@ -308,6 +329,8 @@ def _timing_fp64(tmp: Path, device: str, n: int, reps: int) -> tuple[dict, dict,
         T(f"level {lev}: line sweep", lambda: op.relax(sweeps=1), ncells=nc)
         T(f"level {lev}: linear residual (apply)", lambda: _apply(op, out), ncells=nc)
         del out
+        T(f"level {lev}: sweep, off-line rhs only", lambda: _half_sweep(op, 0), ncells=nc)
+        T(f"level {lev}: sweep, substitution only", lambda: _half_sweep(op, 1), ncells=nc)
 
     # the cycle (M4) and outer iterations with it: the multigrid linear solver, FGMRES + multigrid
     c = cfg.multigrid
@@ -352,7 +375,7 @@ def _timing_fp32(tmp: Path, device: str, n: int, reps: int, ncells: int) -> tupl
     print("  FP32 residual / FP32 solve")
     T = Timer(device, reps, ncells)
     T("residual (mean flow, ghosts)", lambda: s.integrator.rhs(0.0, 0))
-    T("assemble line blocks (mean flow)", lambda: imp.assemble(100.0))
+    _time_assembly(T, imp)
     sweep = T("line sweep (mean flow)", lambda: imp.relax(sweeps=1))
     return T.data, sweep
 

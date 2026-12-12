@@ -955,11 +955,31 @@ class ImplicitSolver:
                           self.cfg.line_streams)
         self.factored = True
 
+    def sweep_launches(self, color: int) -> list[list[tuple]]:
+        """The launches of one colour of a line sweep (-1: line-Jacobi, all lines), one chain per
+        sub-block: the off-line right-hand side, one thread per cell, then the serial substitution
+        (in order on the sub-block's stream)."""
+        s, ng, P = self.s, self.s.ng, self.I.params
+        zebra = color >= 0
+        launches = []
+        for sid, d in self.I.data.items():
+            L, m = self.lines[sid], s.metrics[sid]
+            out = L.dq if zebra else L.dq2
+            n1, n2 = L.dims
+            h2 = (n2 + 1) // 2 if zebra else n2
+            nl, nc = d.sub.nc[L.la], wp.vec3i(*d.sub.nc)
+            launches.append([(self.k_offrhs, (n1, h2, nl) if L.la == 2 else (nl, n1, h2),
+                              [d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, nc, L.la, L.fcode, P, self.jc,
+                               L.rhs, L.dq, color, L.offset, n2], [L.Y], d.sub.device),
+                             (self.k_line, (n1, h2), [nc, ng, L.la, L.Lo, L.Dinv, L.G, color, L.offset, n2],
+                              [L.Y, out], d.sub.device)])
+        return launches
+
     def relax(self, sweeps: int | None = None) -> int:
         """Line relaxation sweeps on the assembled system; the correction ends up in ``dq``. With
         ``sweeps`` None: adaptive (rans.min_sweeps .. rans.sweeps, rans.sweep_tolerance). Returns
         the number of sweeps."""
-        s, ng, P = self.s, self.s.ng, self.I.params
+        s, ng = self.s, self.s.ng
         zebra = self.cfg.smoother == "zebra"
         fixed = sweeps is not None
         nmax = sweeps if fixed else self.cfg.sweeps
@@ -972,21 +992,7 @@ class ImplicitSolver:
                 for L in self.lines.values():
                     wp.copy(L.dq2, L.dq)
             for color in ((0, 1) if zebra else (-1,)):
-                launches = []
-                for sid, d in self.I.data.items():
-                    L, m = self.lines[sid], s.metrics[sid]
-                    out = L.dq if zebra else L.dq2
-                    n1, n2 = L.dims
-                    h2 = (n2 + 1) // 2 if zebra else n2
-                    nl, nc = d.sub.nc[L.la], wp.vec3i(*d.sub.nc)
-                    # the off-line right-hand side, one thread per cell, then the serial substitution
-                    # (a chain: in order on the sub-block's stream)
-                    launches.append([(self.k_offrhs, (n1, h2, nl) if L.la == 2 else (nl, n1, h2),
-                                      [d.W, d.mut, m.Si, m.Sj, m.Sk, m.vol, ng, nc, L.la, L.fcode, P, self.jc,
-                                       L.rhs, L.dq, color, L.offset, n2], [L.Y], d.sub.device),
-                                     (self.k_line, (n1, h2), [nc, ng, L.la, L.Lo, L.Dinv, L.G, color, L.offset, n2],
-                                      [L.Y, out], d.sub.device)])
-                launch_concurrent(launches, self.cfg.line_streams)
+                launch_concurrent(self.sweep_launches(color), self.cfg.line_streams)
                 if not zebra:
                     for L in self.lines.values():
                         L.dq, L.dq2 = L.dq2, L.dq

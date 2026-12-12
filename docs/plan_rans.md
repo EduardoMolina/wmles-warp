@@ -683,7 +683,7 @@ increment below).
       Most of that gain is concurrency: the summed kernel time is 2.9× the wall time, so on
       average about three sub-block kernels run at once.
     - *Reading:* one zebra launch takes about the same time on every sub-block (1.7–2.6 ms, while
-      the assembly varies 3×), and on the box a 4096-line colour of 128 cells takes ~3.2 ms. So a
+      the assembly varies 3×), and on the box an 8192-line colour of 128 cells takes ~3.2 ms. So a
       launch is the serial latency of one line, ~25 µs per cell, and does not depend on the number
       of lines. Removing the block inverse from the sweep (now in `k_factor`) barely changed this
       latency, so the cost per cell was the four matrix-free off-line products (`visc_K` +
@@ -700,10 +700,40 @@ increment below).
   (`launch_concurrent` takes lists). No memory is added, and the results are bitwise identical:
   same operations in the same order (CPU: 2DZP plate, zebra 1 and 3 partitions, line-Jacobi,
   FGMRES on the operator, multigrid solver, and Couette with the line axis j).
-  - *To do:* rerun `gpu_check.py` and the L2 profile on the A10G (wall time of the 100
-    iterations, against 55.0 s before this change). Expected: the mean-flow sweep becomes
-    ~2× faster on the box, and more on L2, where the GPU is under-filled. If the halo launches then
-    dominate, fuse each device's `copy_direct` pairs into one launch.
+  - *A10G rerun* ([results/gpu_check_cuda0.json](../verification/results/gpu_check_cuda0.json),
+    `--skip correct`; 128³ box). Still race-free and partition-independent; pieces this change does
+    not touch moved by about 1 % or less.
+
+    | ms | before | after | gain |
+    |---|---|---|---|
+    | mean-flow sweep, L0 | 6.47 | 5.61 | 1.15× |
+    | sweep, L1 / L2 / L3 | 2.71 / 1.46 / 0.64 | 1.20 / 0.55 / 0.36 | 2.3 / 2.7 / 1.8× |
+    | V(2,2) cycle, 20 coarse sweeps | 54.1 | 34.0 | 1.59× |
+    | outer iteration, relax / FGMRES | 121.0 / 174.1 | 118.5 / 171.7 | 1.02 / 1.01× |
+    | outer iteration, multigrid / FGMRES + multigrid | 157.7 / 211.9 | 137.1 / 191.3 | 1.15 / 1.11× |
+
+    - The expected ~2× holds on the coarse levels only. Before, one colour took 20–23 µs per cell of
+      line length on every level (serial latency). Now it takes 9–11 µs on L1–L3, while L0 (1 M cells
+      per colour) is limited by the cell throughput. Estimated traffic is ~740 B/cell per sweep, about
+      half of the L0 sweep time at 600 GB/s, so at most ~2× is left there.
+    - A relax iteration (4 sweeps) is now residuals and norms 53 ms, assemblies and factorizations
+      44 ms, sweeps 27 ms (timed apart; they add up to 5 % more than the iteration). These
+      iterations start from the free stream at low CFL, so they are a lower bound for production.
+    - **The mean-flow assembly is the next target.** It takes 27.8 ms, and 25.3 ms with FP32 inputs,
+      against 3.3 ms for the whole FP32 mean-flow residual: the cost is not FP64. Candidates: the
+      |A_Roe| blocks, built column by column for 8 blocks per cell, and the size of the unrolled
+      kernel (the boundary branches are repeated for the 6 faces). `gpu_check.py` now times the
+      assembly with Rusanov dissipation too, to tell them apart.
+    - A multigrid iteration costs 1.16× a relax iteration with 4 sweeps, so on the box it is cheaper
+      once relax needs more than ~7 mean-flow sweeps (CRM L2 takes ~13).
+    - Memory was 1974 B/cell with JFNK and 2113 with multigrid (+8): the SA-RC field `fr1` was
+      allocated in full without RC. Fixed after this run (bitwise identical results).
+  - *To do:* the L2 profile on the A10G (wall time of the 100 iterations, against 55.0 s before this
+    change; [results/profile.out](../verification/results/profile.out) predates it). L2 has a few
+    hundred lines per launch, like the coarse levels of the box, so ~2× on its mean-flow `k_line` is
+    plausible. If the halo launches then dominate, fuse each device's `copy_direct` pairs into one
+    launch. Also rerun `gpu_check.py` for the new timings (`k_offrhs` and `k_line` apart on every
+    level, Rusanov assembly), and once its `correct` section, skipped since the sweep changes.
 - Switch from relax to JFNK at a residual drop (relax is cheap and robust early; JFNK pays off
   in the final phase) and an ε/forcing-term (Eisenstat–Walker) study.
 - Krylov memory at m = 10 is 21 FP32 vec5 arrays (420 B/cell, 504 coupled): over the R5 budget of

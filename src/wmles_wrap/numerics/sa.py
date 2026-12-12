@@ -391,6 +391,7 @@ def sa_kernels(mp: MixedPrecision):
         Sk: wp.array3d(dtype=rv3),
         vol: wp.array3d(dtype=rs),
         fr1: wp.array3d(dtype=rs),
+        rc: int,
         ng: int,
         p: Params,
         Rn: wp.array3d(dtype=rs),
@@ -413,7 +414,10 @@ def sa_kernels(mp: MixedPrecision):
                 c = face_coefs(Wi, W[nb[0], nb[1], nb[2]], nti, ntj, xi, xc[nb[0], nb[1], nb[2]], S, p)
                 acc = acc + (c[1] - c[0]) * (ntj - nti)
         V = vol[idx[0], idx[1], idx[2]]
-        src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], fr1[a0, b0, c0], p)
+        fr = rs(1.0)
+        if rc == 1:
+            fr = fr1[a0, b0, c0]
+        src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], fr, p)
         Rn[a0, b0, c0] = acc + V * src[0]
 
     # ---- implicit step --------------------------------------------------------------------------
@@ -430,6 +434,7 @@ def sa_kernels(mp: MixedPrecision):
         Sk: wp.array3d(dtype=rv3),
         vol: wp.array3d(dtype=rs),
         fr1: wp.array3d(dtype=rs),
+        rc: int,
         cfl: rs,
         ng: int,
         nc: wp.vec3i,
@@ -489,7 +494,10 @@ def sa_kernels(mp: MixedPrecision):
                         lo = off
                     else:
                         up = off
-        src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], fr1[a0, b0, c0], p)
+        fr = rs(1.0)
+        if rc == 1:
+            fr = fr1[a0, b0, c0]
+        src = source(nti, Wi, GU[idx[0], idx[1], idx[2]], dwall[idx[0], idx[1], idx[2]], fr, p)
         diag = diag + V * src[1]
         Dn[idx[0], idx[1], idx[2]] = s(diag)
         Ln[idx[0], idx[1], idx[2]] = s(lo)
@@ -609,14 +617,16 @@ class SAModel:
         self._sumsq: SumSquares | None = None  # residual norm reduction, built on first use
         self.nut, self.R, self.D, self.L, self.U, self.Pv, self.G, self.Y, self.dn, self.dn2 = ({} for _ in range(10))
         self.C = {}  # off-line coefficients per cell (k_assemble -> k_line)
-        self.fr1 = {}  # SA-RC f_r1 per interior cell (1 without RC), from the last residual()
+        # SA-RC f_r1 per interior cell, from the last residual(); without RC a single 1 that the kernels
+        # do not read (a full FP64 field would be 8 B/cell)
+        self.fr1 = {}
         self.factored = False  # Pv, G match the assembled D, L, U
         for sb in solver.subs:
             pad = sb.padded_shape_cells(ng)
             dev = sb.device
             self.nut[sb.id] = wp.full(pad, rp.scalar(self.nut_inf), dtype=rp.scalar, device=dev)
             self.R[sb.id] = wp.zeros(sb.nc, dtype=rp.scalar, device=dev)
-            self.fr1[sb.id] = wp.full(sb.nc, rp.scalar(1.0), dtype=rp.scalar, device=dev)
+            self.fr1[sb.id] = wp.full(sb.nc if self.rc else (1, 1, 1), rp.scalar(1.0), dtype=rp.scalar, device=dev)
             for arr in (self.D, self.L, self.U, self.Pv, self.G, self.Y, self.dn, self.dn2):
                 arr[sb.id] = wp.zeros(pad, dtype=sp.scalar, device=dev)
             self.C[sb.id] = wp.zeros(pad, dtype=wp.types.vector(6, sp.scalar), device=dev)
@@ -659,8 +669,8 @@ class SAModel:
         for sid, d in s.integrator.data.items():
             m = s.metrics[sid]
             wp.launch(self.k_residual, dim=d.sub.nc,
-                      inputs=[d.W, d.GU, self.nut[sid], dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid], ng,
-                              s.integrator.params], outputs=[self.R[sid]], device=d.sub.device)
+                      inputs=[d.W, d.GU, self.nut[sid], dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid],
+                              int(self.rc), ng, s.integrator.params], outputs=[self.R[sid]], device=d.sub.device)
             if self.source_fn is not None:
                 if sid not in self._src:
                     xc = d.xc_interior.reshape(-1, 3)
@@ -700,8 +710,7 @@ class SAModel:
             L, m = self.layout[sid], s.metrics[sid]
             wp.launch(self.k_assemble, dim=d.sub.nc,
                       inputs=[d.W, d.GU, self.nut[sid], d.mut, dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid],
-                              rs(cfl), ng,
-                              wp.vec3i(*d.sub.nc), L.la, L.fcode, P],
+                              int(self.rc), rs(cfl), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, P],
                       outputs=[self.D[sid], self.L[sid], self.U[sid], self.C[sid]], device=d.sub.device)
             self.dn[sid].zero_()
             self.dn2[sid].zero_()

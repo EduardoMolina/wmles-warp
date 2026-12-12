@@ -56,7 +56,7 @@ def run_sa_mms(n: int, partitions: int = 3, reynolds: float = 1000.0, max_iterat
             "periodic": [{"translation": [2.0, 0.0, 0.0]}],
             "solver": {"mode": "rans" if dt is None else "urans"},
             "rans": {"turbulence": "sa", "max_iterations": max_iterations, "tolerance": 1e-11,
-                     **({} if dt is None else {"cfl_start": 100.0, "dual_time": {
+                     **({} if dt is None else {"dual_time": {
                          "tolerance": 1e-7, "max_subiterations": 100}}), **(rans or {})},
             "output": {"dir": str(tmp / "out")},
             "run": {"log_every": 10**6, "dt": dt},

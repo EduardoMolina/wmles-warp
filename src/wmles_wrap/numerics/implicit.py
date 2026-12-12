@@ -885,10 +885,14 @@ class ImplicitSolver:
         self.jc = wp.types.vector(4, self.mp.solve.scalar)(
             1.0 if self.jacobian == "roe" else 0.0, self.cfg.implicit_dissipation, self.cfg.jacobian_entropy_fix,
             self.cfg.jacobian_entropy_fix_linear)
+        # first CFL of the ramp: of the run (steady) or of every physical step (dual time)
+        self.cfl_start = (min(self.cfg.dual_time.cfl_start, self.cfg.cfl_max) if solver.cfg.solver.mode == "urans"
+                          else self.cfg.cfl_start)
         self.iteration = 0
         self.time = 0.0  # time of the residual (dual time: the new level)
         # dual time, one row per physical step (STEP_COLUMNS)
         self.steps: list[tuple] = []
+        self.unconverged = 0  # physical steps that ended at max_subiterations above the tolerance
         self.last_sweeps = 0
         self.factored = False  # Dinv, G match the assembled D, Lo, Up (reset by every change of D)
         self.res0 = None
@@ -930,11 +934,11 @@ class ImplicitSolver:
         return float(np.sqrt(np.sum((per / self.ref) ** 2))), per
 
     def cfl(self, res: float) -> float:
-        c = self.cfg
+        c, start = self.cfg, self.cfl_start
         if self.res0 is None or res <= 0:
-            val = c.cfl_start
+            val = start
         else:
-            val = min(c.cfl_max, max(c.cfl_start, c.cfl_start * (self.res0 / res) ** c.ser_exponent))
+            val = min(c.cfl_max, max(start, start * (self.res0 / res) ** c.ser_exponent))
         return float(f"{val:.4g}")
 
     def assemble(self, cfl: float) -> None:
@@ -1148,6 +1152,7 @@ class ImplicitSolver:
             steady = res <= c.absolute_tolerance and rt <= c.absolute_tolerance
             done = res <= c.tolerance * self.res0 and (self.turb is None or rt <= c.tolerance * self.res0_turb)
             if steady or (done and n >= c.min_subiterations) or n >= c.max_subiterations:
+                self.unconverged += not (steady or done)
                 break
             self.correct(res, per, rt)
             n += 1

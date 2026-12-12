@@ -244,19 +244,23 @@ class ForceConvergenceCfg:
 @dataclass
 class DualTimeCfg:
     """Physical time stepping of solver.mode: urans (ImplicitSolver.step). Every step of size run.dt
-    solves the BDF equations with pseudo-time subiterations (rans.linear_solver, rans.cfl_*; the CFL
-    ramp restarts every step)."""
+    solves the BDF equations with pseudo-time subiterations (rans.linear_solver and the other rans settings)."""
 
     scheme: str = "bdf2"  # bdf2 (variable step, BDF1 start-up) | bdf1
     # a step ends when the unsteady residual (mean flow, and nu tilde with SA) has dropped by
     # ``tolerance`` since its first subiteration, or is below ``absolute_tolerance`` (rms of dQ/dt
     # in free-stream units: flows that are already steady), or after max_subiterations. The defaults
-    # keep the iteration error a few percent of the BDF2 error (verification/vortex.py; a drop of
-    # 1e-2 does not, and at small steps the first residual is so small that min_subiterations counts)
+    # keep the iteration error within a few percent of the BDF2 error (verification/vortex.py; steps
+    # that stop after 2 subiterations, as at small dt even with a 1e-3 drop, reach half of it)
     tolerance: float = 1.0e-3
-    absolute_tolerance: float = 1.0e-10
+    absolute_tolerance: float = 1.0e-8
     min_subiterations: int = 3
     max_subiterations: int = 20
+    # pseudo-time CFL of the first subiteration of every step, in place of rans.cfl_start (the ramp
+    # restarts every step; capped by rans.cfl_max). The physical step is itself a local CFL of ~1e5 in
+    # the cells of a resolved boundary layer, so a smaller pseudo-time CFL dominates the diagonal and
+    # stalls the subiterations (NACA 0012, SA: 30 are not enough with 100, 5 are with 1e4 and fgmres)
+    cfl_start: float = 1.0e4
 
 
 SA_TURBULENCE = ("sa", "sa-rc", "sa-qcr2000", "sa-rc-qcr2000")
@@ -563,6 +567,8 @@ def _validate(cfg: CaseConfig) -> None:
     choice(dual.scheme, ("bdf1", "bdf2"), "rans.dual_time.scheme")
     if not 0 < dual.tolerance < 1 or dual.absolute_tolerance < 0:
         raise ConfigError("rans.dual_time: need 0 < tolerance < 1 and absolute_tolerance >= 0")
+    if dual.cfl_start <= 0:
+        raise ConfigError("rans.dual_time.cfl_start must be > 0")
     if not 1 <= dual.min_subiterations <= dual.max_subiterations:
         raise ConfigError("rans.dual_time: need 1 <= min_subiterations <= max_subiterations")
     if cfg.solver.mode == "urans" and (cfg.run.dt is None or cfg.run.dt <= 0):

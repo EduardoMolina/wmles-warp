@@ -495,6 +495,11 @@ class Solver:
             self.write_output(writer)
         self.write_stats()
         self._write_subiterations()
+        if self.implicit is not None and self.implicit.unconverged:
+            log.warning("dual time: %d of %d steps ended at rans.dual_time.max_subiterations before the unsteady "
+                        "residual dropped by %g (subiterations.dat); rans.linear_solver: fgmres, a larger "
+                        "rans.krylov_restart or a smaller run.dt converge faster", self.implicit.unconverged, len(self.implicit.steps),
+                        self.cfg.rans.dual_time.tolerance)
         self.write_restart(self.out_dir / "restart_final.npz")
 
     def _write_subiterations(self) -> None:
@@ -775,7 +780,7 @@ class Solver:
             if self.cfg.solver.mode == "urans":
                 q = r.dual_time
                 lines.append(f"dual time        : {q.scheme}, dt {self.cfg.run.dt:g}, {q.min_subiterations} to "
-                             f"{q.max_subiterations} subiterations, drop {q.tolerance:g}")
+                             f"{q.max_subiterations} subiterations, drop {q.tolerance:g}, CFL from {q.cfl_start:g}")
         nper = sum(1 for i in self.interfaces if i.periodic)
         lines.append(f"block interfaces : {len(self.interfaces)} one-sided ({nper} periodic)")
         gcl = max(m.gcl_max() for m in self.metrics.values())

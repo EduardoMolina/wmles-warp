@@ -73,7 +73,7 @@ def run_dual(n: int, dt: float, t_end: float, scheme: str = "bdf2", tolerance: f
              rans: dict | None = None, partitions: int = 1):
     """(state at t_end, mean subiterations per step, seconds)."""
     s = vortex_solver(Path(tempfile.mkdtemp()), n, "urans", dt, partitions=partitions, rans={
-        "cfl_start": 100.0, **(rans or {}),
+        **(rans or {}),
         "dual_time": {"scheme": scheme, "tolerance": tolerance, "max_subiterations": sub}})
     t0 = time.perf_counter()
     s.advance(t_end=t_end)

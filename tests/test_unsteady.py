@@ -222,6 +222,20 @@ def test_run_from_a_steady_restart(tmp_path):
     np.testing.assert_array_equal(np.loadtxt(r.out_dir / "forces.dat")[:, 0], [1, 2, 3, 4])
 
 
+def test_subiterations_converge_and_unconverged_steps_are_reported(tmp_path, caplog):
+    """SA plate from the free stream: FGMRES with the default dual_time settings converges every step;
+    a run whose steps stop at max_subiterations says so."""
+    fg = {"linear_solver": "fgmres"}
+    s = _sa_plate(tmp_path / "a", rans=fg, steps=5)
+    s.run()
+    assert s.implicit.unconverged == 0 and "max_subiterations" not in caplog.text
+    assert all(r[3] < 20 and r[6] <= 1e-3 and r[7] <= 1e-3 for r in s.implicit.steps)
+    dual = {"min_subiterations": 1, "max_subiterations": 1, "tolerance": 1e-6}
+    s = _sa_plate(tmp_path / "b", rans=fg, dual=dual, steps=2)
+    s.run()
+    assert s.implicit.unconverged == 2 and "2 of 2 steps ended at rans.dual_time.max_subiterations" in caplog.text
+
+
 def test_large_steps_reach_the_steady_solution(tmp_path):
     """Laminar plate from the free stream: large physical steps end in the steady solution, where
     the steps stop at the absolute tolerance without a correction."""

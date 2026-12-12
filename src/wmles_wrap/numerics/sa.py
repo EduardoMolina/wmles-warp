@@ -740,7 +740,8 @@ class SAModel:
             L, m = self.layout[sid], s.metrics[sid]
             wp.launch(self.k_assemble, dim=d.sub.nc,
                       inputs=[d.W, d.GU, self.nut[sid], d.mut, dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid],
-                              int(self.rc), rs(cfl), rs(s.integrator.bdf[0]), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode, P],
+                              int(self.rc), rs(cfl), rs(s.integrator.bdf[0]), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode,
+                              P],
                       outputs=[self.D[sid], self.L[sid], self.U[sid], self.C[sid]], device=d.sub.device)
             self.dn[sid].zero_()
             self.dn2[sid].zero_()

@@ -66,6 +66,17 @@ def test_beam_modes_about_the_aeroelastic_shape(tmp_path):
         for x, y, d in zip(s.parent_blocks, new, m.dx):
             np.testing.assert_allclose((y - x) / eps, d, atol=1e-9 * np.abs(d).max() + 1e-12 / eps)
         assert max(np.abs(d).max() for d in m.dx) > 0
+    # units: 2 q_inf k^3 x (nondimensional generalized force) = mode shape . beam load vector (up to the face
+    # quadrature: 2e-2 here, second order in the cell size)
+    states = s.parent_states()
+    for U, x in zip(states, s.parent_blocks):
+        zc = 0.5 * (x[:-1, :-1, :-1, 2] + x[1:, 1:, 1:, 2])
+        U[..., 4] *= 1.0 + 0.3 * np.tanh(zc)
+    s.load_parent_states(states)
+    Q = 2.0 * 50.0 * ae.wing.k**3 * generalized_forces(modes, wall_forces(s))
+    want = shapes.T @ ae.load_vector()
+    assert ae.wing.k == 2.0 and np.abs(want).max() > 0
+    np.testing.assert_allclose(Q, want, atol=0.02 * np.abs(want).max())
 
 
 CASE = {"modes": [{"type": "plunge"}, {"type": "pitch", "center": [1.0, 0.0, 0.5]}],

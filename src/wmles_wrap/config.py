@@ -448,6 +448,20 @@ class LfdCfg:
     steady: bool = True  # converge the steady state first (False: linearize about the restart file as it is)
 
 
+@dataclass
+class FlutterCfg:
+    """p-k flutter analysis with the GAFs of the lfd: block (structure/flutter.py; ``python -m wmles_wrap
+    flutter case.yaml``, no flow solution). Structure units throughout."""
+
+    velocity: float  # free-stream speed [structure length / s], fixed over the sweep
+    q_max: float  # dynamic pressure sweep from 0 to q_max
+    points: int = 100
+    damping: float | list[float] = 0.0  # modal damping ratio (one value, or one per mode)
+    # structure length of one nondimensional length (default: deform.axis.scale / grid scale)
+    length: float | None = None
+    modes: list[str] | None = None  # default: all modes of lfd.npz
+
+
 # force monitor columns (Solver.force_coefficients, forces.dat)
 FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
 VOLUME_FIELDS = ("rho", "u", "v", "w", "p", "T", "mach", "wall_distance", "nut", "mut")
@@ -498,6 +512,7 @@ class CaseConfig:
     modes: list[ModeCfg] = field(default_factory=list)
     motion: MotionCfg | None = None
     lfd: LfdCfg | None = None
+    flutter: FlutterCfg | None = None
     case_dir: Path = field(default_factory=Path.cwd)
 
     @property
@@ -783,6 +798,15 @@ def _validate_modes(cfg: CaseConfig, choice) -> None:
         if a.preconditioner == "multigrid" and cfg.rans.multigrid.levels < 1:
             raise ConfigError("lfd.preconditioner: multigrid needs rans.multigrid.levels >= 1")
         _validate_moving(cfg, "lfd")
+    if cfg.flutter is not None:
+        a = cfg.flutter
+        if cfg.lfd is None:
+            raise ConfigError("flutter needs an lfd block (the generalized aerodynamic forces)")
+        damp = a.damping if isinstance(a.damping, list) else [a.damping]
+        if a.velocity <= 0 or a.q_max <= 0 or a.points < 1 or min(damp, default=-1.0) < 0:
+            raise ConfigError("flutter: need velocity, q_max > 0, points >= 1 and damping >= 0")
+        if a.length is not None and a.length <= 0:
+            raise ConfigError("flutter.length must be > 0")
 
 
 def _validate_moving(cfg: CaseConfig, name: str) -> None:

@@ -90,6 +90,25 @@ def _cmd_beam(args) -> int:
     return 0
 
 
+def _cmd_flutter(args) -> int:
+    from .config import load_config
+    from .structure.flutter import run_flutter, solver_from_file
+
+    cfg = load_config(args.case)
+    if cfg.flutter is None:
+        print("flutter needs a flutter: block")
+        return 1
+    _, names = solver_from_file(cfg, args.gafs)
+    r = run_flutter(cfg, args.gafs)
+    for fp in r.points:
+        print(f"flutter: mode {names[fp.mode]}, q = {fp.q:.6g}, omega = {fp.omega:.6g} rad/s")
+    if not r.points:
+        print(f"no flutter up to q = {cfg.flutter.q_max:g}")
+    if r.divergence is not None:
+        print(f"divergence: q = {r.divergence:.6g}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wmles_wrap", description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -122,6 +141,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--shear", choices=["none", "bdf"], default="none",
                    help="none: Euler-Bernoulli; bdf: PBEAM shear flexibility with K1 = K2 = 1 (NASTRAN default)")
     p.set_defaults(func=_cmd_beam)
+
+    p = sub.add_parser("flutter", help="p-k flutter analysis from the GAFs of a finished lfd: run (lfd.npz)")
+    p.add_argument("case")
+    p.add_argument("--gafs", help="lfd.npz (default: in the output directory of the case)")
+    p.set_defaults(func=_cmd_flutter)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(message)s")

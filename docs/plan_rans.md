@@ -27,7 +27,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | started (branch `rans-r4`): force/moment stopping criterion; SA-RC and SA-QCR2000, validated on TMR NACA 0012 (SA-RC) and 3DSSD (SA-QCR2000) |
 | R6 | Dual-time stepping (URANS) | in progress (branch `rans-r6`): `solver.mode: urans`, BDF2, verified on the isentropic vortex, an unsteady SA MMS, cylinder shedding at Re = 100 and the steady TMR cases; OAT15A buffet set up, URANS runs to be done on the GPU node |
 | R7 | DDES / IDDES | not started |
-| R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1), the coupling loop with a C_L driver and the NASTRAN SOL 101/103 verification done; `rans-r6` merged; moving-grid URANS and motion modes done, linearized frequency domain (LFD) with p-k flutter in progress; the CRM Case 2a run open |
+| R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1), the coupling loop with a C_L driver and the NASTRAN SOL 101/103 verification done; `rans-r6` merged; moving-grid URANS and motion modes done, linearized frequency domain (LFD) solver, generalized aerodynamic forces and p-k flutter done; open: the CRM Case 2a run, the CRM GAFs and flutter (GPU node), BSCW and NACA 64A010 (grids to be supplied) |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
 | R10 | Chimera (overset) grids for wing/fuselage/tail configurations | not started |
 
@@ -1027,8 +1027,41 @@ state for a p-k flutter analysis, as FUN3D's LFD (training session 11, 2023; NTR
 - M2, done: `modes:` (plunge, pitch, beam modes; [structure/modes.py](../src/wmles_wrap/structure/modes.py))
   and the forced harmonic motion `motion:` (URANS), with the generalized forces of every step in
   `motion.dat`.
-- M3 to M7, to do: LFD solver, driver and GAFs, p-k flutter, CRM L1 beam modes, then NACA 64A010
-  (AGARD CT6) and BSCW (grids and the CT6 data to be supplied).
+- M3, done: LFD solver ([numerics/lfd.py](../src/wmles_wrap/numerics/lfd.py)).
+  - With X = X₀ + x̂ eˢᵗ, Q = Q₀ + q̂ eˢᵗ: [sV − ∂R/∂Q] q̂ = ∂R/∂X x̂ + s (∂R/∂Ẋ x̂ − Q₀ V̂), ν̃ coupled
+    (advective form: no V̂ term). s is any complex number.
+  - ∂R/∂Q products: two real Jacobian-free products (forward differences; `difference: central` at twice
+    the cost). The right-hand side comes once per mode from central differences over `update_grid(X₀ ± h x̂)`
+    (metrics, boundary conditions, wall distance) and over ± grid velocity; state and grid are restored
+    bitwise.
+  - Right-preconditioned restarted complex GMRES. The preconditioner is the real line or multigrid solver
+    with a fixed number of sweeps on V/Δτ + |s|V − J̃, applied to the real and imaginary parts. It is a
+    fixed linear operator, so only one set of vectors is stored: 4.8 kB per cell with `lfd.restart` 100.
+  - The residual must be differentiable: use `numerics.entropy_fix_linear` 0.05 for LFD cases. Without it
+    the kink of |u_n| in the Roe flux makes the right-hand side converge only at first order in the
+    step (and SA keeps its upwind switch).
+- M4, done: driver ([harmonic.py](../src/wmles_wrap/harmonic.py)), run after the steady or static
+  aeroelastic solution or about a restart file (`lfd.steady: false`). `gafs.dat` in the FUN3D row layout
+  is extended after every solve and resumed; `lfd.npz`; real and imaginary C_p on the walls. Verification
+  on the NACA 0012: [verification/README.md](../verification/README.md).
+- M5, done: p-k flutter ([structure/flutter.py](../src/wmles_wrap/structure/flutter.py), `flutter:`
+  block, `python -m wmles_wrap flutter case.yaml`).
+  - (p²M + pC + K − q G(k)) ξ = 0, G = 2 l³ c_i c_j GAF in structure units, cubic spline in k through the
+    computed frequencies and their mirror images.
+  - U and M are fixed and q is swept. Modes are followed from q = 0 with the mode-shape correlation and an
+    adaptive step; two modes never share a root; the flutter point is bisected. Divergence from
+    det(K − q Re G(0)) = 0.
+  - The static shape is that of the linearization state. The outer loop (repeat the static solution at
+    the flutter q) is manual.
+- M6, CRM L1 beam modes: [cases/crm/case_l1_lfd.yaml](../cases/crm/case_l1_lfd.yaml) (5 modes × 8
+  frequencies about the Case 2a shape), `verification/lfd_flutter.py` and the resumable GPU-node script
+  `verification/lfd_flutter_gpu.sh`. Production run open. Its steady state stalls near a residual drop of
+  1e-5 (open R5 item), and the GAFs carry that error.
+- M7, open until the grids are supplied: BSCW, AePW-2 Case 2
+  ([cases/bscw/case_lfd.yaml](../cases/bscw/case_lfd.yaml); experiment 168.8 psf, FUN3D/SFE 152.95 psf) and
+  NACA 64A010, AGARD CT6 ([cases/naca64a010/case_ct6.yaml](../cases/naca64a010/case_ct6.yaml),
+  `verification/ct6.py`, which also needs the R-702 tables). Both scripts run end to end on a TMR NACA 0012
+  grid in place of the missing ones.
 
 **Step 2: general surface → volume operator for R9**
 - The same IDW, as a Warp function of the surface displacement.

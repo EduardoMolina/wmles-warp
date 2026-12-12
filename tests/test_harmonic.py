@@ -38,6 +38,7 @@ def test_driver_files_and_resume(tmp_path, monkeypatch):
     gaf = LfdAnalysis(a).run()
     assert calls == [("plunge", 1.0j), ("pitch", 1.0j)]
     np.testing.assert_allclose(gaf, z["gaf"], rtol=1e-5)
+    assert (np.load(a.out_dir / "lfd.npz")["vectors"] > 0).all()  # with those of the earlier run
     # another steady state or frequency list is refused
     a.cfg.lfd.reduced_frequencies = [0.0, 0.3]
     with pytest.raises(ValueError, match="another case"):

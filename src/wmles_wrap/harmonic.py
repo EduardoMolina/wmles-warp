@@ -13,7 +13,8 @@ Output in the case's output directory:
 - ``gafs.dat``: one row per frequency and perturbed mode: frequency index, mode index (from 1), then the real
   and imaginary part of the generalized force in every mode (the row layout of FUN3D's gafs.dat). Rows are
   appended after every solve; a new run of the same case about the same state continues with the missing ones.
-- ``lfd.npz``: everything the flutter analysis (structure/flutter.py) needs, and the solver statistics.
+- ``lfd.npz``: everything the flutter analysis (structure/flutter.py) needs, and the solver statistics (after every
+  solve; missing solutions are NaN).
 - ``lfd_surface_*.vtm``: real and imaginary C_p amplitude on the walls.
 """
 
@@ -59,6 +60,10 @@ class LfdAnalysis:
     def path(self) -> Path:
         return self.s.out_dir / "gafs.dat"
 
+    @property
+    def npz(self) -> Path:
+        return self.s.out_dir / "lfd.npz"
+
     def _header(self) -> str:
         f = self.s.cfg.flow
         return (f"# M {f.mach:.8g} Re {f.reynolds:.8g} alpha {f.alpha:.8g} beta {f.beta:.8g} k_length {self.cfg.k_length:.8g}\n"
@@ -89,23 +94,32 @@ class LfdAnalysis:
             if len(r) == 2 + 2 * len(self.names):  # a last line cut by an interruption is dropped
                 v = np.array([float(x) for x in r[2:]])
                 self.gaf[int(r[0]) - 1, :, int(r[1]) - 1] = v[0::2] + 1j * v[1::2]
+        if self.npz.exists():  # solver statistics of the earlier solutions
+            with np.load(self.npz) as z:
+                if z["vectors"].shape == self.vectors.shape:
+                    self.vectors[:], self.drop[:], self.seconds[:] = z["vectors"], z["drop"], z["seconds"]
         return int(np.sum(~np.isnan(self.gaf[:, 0, :].real)))
 
     def write(self) -> None:
-        """gafs.dat (frequency outer loop, perturbed mode inner loop) and lfd.npz."""
+        """gafs.dat, sorted (frequency outer loop, perturbed mode inner loop), and lfd.npz."""
         done = ~np.isnan(self.gaf[:, 0, :].real)
         with open(self.path, "w") as fh:
             fh.write(self._header())
             for n, j in np.argwhere(done):
                 fh.write(self._row(n, j))
+        self._write_npz()
+
+    def _write_npz(self) -> None:
         f, w = self.s.cfg.flow, self.s.wing if self.s.aeroelastic is None else self.s.aeroelastic.wing
         none = lambda v: np.nan if v is None else v  # noqa: E731
-        np.savez(self.s.out_dir / "lfd.npz", gaf=self.gaf, reduced_frequencies=self.k, omega=self.omega,
+        tmp = self.npz.with_name("lfd_tmp.npz")  # an interruption leaves the old file
+        np.savez(tmp, gaf=self.gaf, reduced_frequencies=self.k, omega=self.omega,
                  k_length=self.cfg.k_length, names=np.array(self.names), steady=self.steady, vectors=self.vectors,
                  drop=self.drop, seconds=self.seconds, frequency=[none(m.frequency) for m in self.modes],
                  mass=[none(m.mass) for m in self.modes], length_mode=[m.length for m in self.modes],
                  structure_length=w.k if w is not None else np.nan, mach=f.mach, alpha=f.alpha, beta=f.beta,
                  reynolds=f.reynolds)
+        tmp.replace(self.npz)
 
     def _write_surface(self, response, n: int, j: int) -> None:
         s = self.s
@@ -146,6 +160,7 @@ class LfdAnalysis:
                 self.vectors[n, j], self.drop[n, j], self.seconds[n, j] = info.vectors, info.drop, info.seconds
                 with open(self.path, "a") as fh:
                     fh.write(self._row(n, j))
+                self._write_npz()
                 self._write_surface(resp, n, j)
                 log.info("lfd: mode %s k %.5g: %d vectors, residual %.2e (%.1f s)  GAF %s", self.names[j], self.k[n],
                          info.vectors, info.drop, info.seconds,

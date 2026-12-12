@@ -56,7 +56,7 @@ At 64³ the curves move toward the DNS, but none has converged: all peak about 1
 | Wall-face diagnostics: force monitor, mean surface samples (p, τ_w, q) assembled across partitions, time-based sampling, statistics and wall-model state carried through a restart onto a different partitioning | `tests/test_wall_stats.py` | force equals a host recomputation to 1e-12; surface means equal the host averages; the restarted run reproduces the uninterrupted statistics to 1e-12 |
 | A-airfoil near stall (α = 13.3°, Re_c = 1e7, M = 0.15), reference WRLES Tamaki & Kawai (AIAA J. 2023) | `cases/a_airfoil/case.yaml`, `cases/a_airfoil/coarsen.py`, `airfoil_surface.py` | set up. CPU smoke test on a 4×2×9-coarsened grid (516 k cells, 6 partitions): connectivity (wake cut, 3 block joins, spanwise periodicity) correct, GCL 1e-16, stable for 3000 steps (0.1 CTU) of the impulsive start, residuals down about 20×. Production run (36.7 M cells, 30 CTU, averaging over the last 10) pending on the GPU node |
 
-## RANS-SA (docs/plan_rans.md stages R0–R4)
+## RANS-SA (docs/plan_rans.md stages R0–R6)
 
 | Study | Script / test | Result |
 |---|---|---|
@@ -80,6 +80,11 @@ At 64³ the curves move toward the DNS, but none has converged: all peak about 1
 | SA-RC f_r1 (Green-Gauss DS/Dt = u·∇S) vs analytic f_r1 of a quadratic velocity field; QCR2000 face flux vs the formula | `tests/test_sa_variants.py` | f_r1 to 1e-11 on a uniform grid; QCR momentum and energy flux differences to 1e-12; plain SA bitwise unchanged (all earlier regressions) |
 | TMR NACA 0012 SA-RC validation, α = 0/10/15°, family II.4 | `sa_naca0012.py --turbulence sa-rc` | see below |
 | TMR 3D supersonic square duct (3DSSD), SA-QCR2000 validation, M = 3.9 | `sa_duct.py` | see below |
+| Dual time stepping (R6): BDF coefficients, time term in residuals, operators, JFNK product and multigrid mass term, partitioning, restart | `tests/test_unsteady.py` | time term exact to 1e-12 (JFNK 1e-6); bitwise for 1 and 3 partitions (relax, FGMRES, multigrid) and across a restart |
+| Dual time, temporal order: isentropic vortex vs SSP-RK3 on the same grid | `vortex.py` | BDF1 0.97, BDF2 2.00; see below |
+| Dual time, temporal order with SA: oscillating manufactured solution | `sa_mms.py --unsteady` | second order in Δt for all variables including ν̃ |
+| Laminar cylinder shedding, Re = 100, M = 0.2 | `cylinder.py` | see below |
+| URANS-SA with large steps from the free stream vs steady RANS: 2DZP 35×25, NACA 0012 II.7 | `urans_steady.py` | C_D of the plate to 1e-12; C_L, C_D, C_My of the airfoil to 3e-9 |
 | Force/moment stopping criterion (`rans.force_convergence`): half-range window, sampling, all criteria together | `tests/test_sa_variants.py` | stop iteration equals a brute-force evaluation; NACA 0012 II.7 stops on C_L 1e-5 / C_D 1e-6 (window 40) after 156 instead of 356 iterations, C_L within 5e-6 of the converged value |
 | CRM wing-body, DPW-5 grid L1 (development, fixed alpha = 2.5 deg, `cfl_max` 200) | `crm_l1.py` | 300 iterations without CFL retries, residual drop 1.6e-5 (limiter plateau), C_L 0.569, C_D 0.0345 (not a DPW result: no C_L driver, unconverged, coarsest grid) |
 
@@ -204,3 +209,32 @@ experiment; Boussinesq SA misses both and its centreline velocity is 3 % high at
 on the 481 grid on the GPU (`cases/tmr/3DSSD/case_saqcr.yaml`). The duct needs `rans.jacobian:
 rusanov`: the Roe implicit operator diverges within ~20 iterations of the M = 3.9 start even at CFL 2
 (laminar too).
+
+Isentropic vortex (`vortex.py --dts 0.1,0.05,0.025,0.0125`), 32×32 cells, M = 0.5, t = 2, rms error of ρv
+against SSP-RK3 with Δt = 0.0025 on the same grid and flux, subiterations converged to 1e-8:
+
+| Δt | BDF1 | order | BDF2 | order |
+|---|---|---|---|---|
+| 0.1 | 1.486e-2 | – | 2.264e-3 | – |
+| 0.05 | 7.970e-3 | 0.90 | 5.853e-4 | 1.95 |
+| 0.025 | 4.133e-3 | 0.95 | 1.474e-4 | 1.99 |
+| 0.0125 | 2.105e-3 | 0.97 | 3.688e-5 | 2.00 |
+
+With the default subiteration settings at Δt = 0.1 the iteration error is 2.0e-5, 1 % of the time error.
+
+Laminar cylinder, Re_D = 100, M = 0.2 (`cylinder.py --rans '{linear_solver: fgmres}' --t-end 200`), O-grid to
+50 D, last 5 shedding periods. References (incompressible): St 0.164–0.166, C_D 1.32–1.35, C_L amplitude
+0.32–0.34:
+
+| grid (first cell) | Δt | St | C_D | C_L amplitude | subiterations |
+|---|---|---|---|---|---|
+| 64×40 (0.02) | 0.1 | 0.1471 | 1.3006 | 0.3204 | 3.1 |
+| 128×80 (0.01) | 0.1 | 0.1607 | 1.3499 | 0.3351 | 3.0 |
+| 192×120 (0.0067) | 0.1 | 0.1627 | 1.3547 | 0.3300 | 3.8 |
+| 256×160 (0.005), t = 170 | 0.1 | 0.1632 | 1.3556 | 0.3283 | 3.0 |
+| 128×80 (0.01) | 0.2 | 0.1587 | 1.3471 | 0.3293 | 4.0 |
+| 128×80 (0.01) | 0.05 | 0.1611 | 1.3502 | 0.3361 | 3.0 |
+
+St rises by 0.0020 and 0.0005 over the last two refinements of the grid, and by 0.0020 and 0.0004 when Δt is
+halved. Second-order extrapolation in both (estimated from these runs, not computed) gives St ≈ 0.164.
+C_D is 0.4 % above the reference range (M = 0.2 here, incompressible references).

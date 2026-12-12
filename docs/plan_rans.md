@@ -25,7 +25,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R3 | TMR verification: flat plate (2DZP), coflowing jet (2DCJ), bump (2DB), then NACA 0012 | in progress (branch `rans-r3`): TMR open BCs, unlimited κ-MUSCL; 2DZP, 2DB, 2DCJ, NACA 0012 α = 10° done (2DB ~0.5 % offsets open) |
 | R4 | Acceleration: FGMRES and geometric multigrid | in progress (branch `rans-r4`): FGMRES (Jacobian-free or on the line operator), coupled (Q, ν̃) Newton–Krylov done; geometric linear multigrid preconditioner (decided; AMG rejected, FAS deferred): M1 coarse levels, M2 transfers, M3 coarse operators and M4 cycle (linear solver and FGMRES preconditioner) done, M5 (measurements) next |
 | R5 | Production steady RANS: NASA CRM (DPW-5/6) | started (branch `rans-r4`): force/moment stopping criterion; SA-RC and SA-QCR2000, validated on TMR NACA 0012 (SA-RC) and 3DSSD (SA-QCR2000) |
-| R6 | Dual-time stepping (URANS) | not started |
+| R6 | Dual-time stepping (URANS) | in progress (branch `rans-r6`): `solver.mode: urans`, BDF2, verified on the isentropic vortex, an unsteady SA MMS, cylinder shedding at Re = 100 and the steady TMR cases; OAT15A buffet open (no grid) |
 | R7 | DDES / IDDES | not started |
 | R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), then general surface → volume | not started |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
@@ -804,21 +804,54 @@ increment below).
 
 ### R6: dual-time stepping (URANS)
 
-- BDF2 in physical time, with pseudo-time inner iterations using the R1/R4 solver (including the
-  multigrid preconditioner; the 3V/(2Δt) term only strengthens the diagonal on every level).
-- Time discretization:
-  - The physical-time source (3Qⁿ⁺¹ − 4Qⁿ + Qⁿ⁻¹)/(2Δt) is added to the FP64 residual.
-  - 3V/(2Δt) is added to the diagonal blocks.
-  - BDF1 start-up. ν̃ also uses BDF2.
-- Store Qⁿ and Qⁿ⁻¹ in FP64 (+80 B/cell).
-- Inner iterations:
-  - Stop on a residual drop (e.g. 2–3 orders) or a maximum subiteration count.
-  - Limit the pseudo-time local steps relative to Δt for stability.
-- Statistics, probes and the force monitor reuse the LES infrastructure (`k_stats`, `forces.dat`).
-- Verify:
-  - Temporal order with an isentropic convected vortex.
-  - Laminar cylinder shedding at Re = 100: St ≈ 0.165, C_D, C_L amplitude.
-  - URANS-SA OAT15A buffet onset and frequency (links to Phase 4).
+`solver.mode: urans` with a physical step `run.dt` (required) and a `rans.dual_time` block. The time
+loop is the LES one (`Solver.advance`), so statistics, `forces.dat`, output and restart are shared.
+
+**Formulation (done, `ImplicitSolver.step`)**
+- Each step solves R*(Q) = R(Q, tⁿ⁺¹) − V [c₀ (Q − Qⁿ) − c₁ (Qⁿ − Qⁿ⁻¹)] = 0 from Q = Qⁿ, with
+  c₀ = (1+2ω)/((1+ω)Δt), c₁ = ω²/((1+ω)Δt), ω = Δt/Δt_prev (BDF2 with variable steps: 3/2 and 1/2 at
+  ω = 1); BDF1 for the first step. The same for ν̃. The increment form avoids the cancellation in
+  3Qⁿ⁺¹ − 4Qⁿ + Qⁿ⁻¹.
+- The residual kernels subtract the time derivative, so norms, right-hand sides and JFNK differences
+  contain it, and the residual stays a pure function (adjoint rule 1). The operators store
+  V/Δτ + c₀V as the mass term, so the Krylov weights and the multigrid Galerkin sum need no special case.
+- The physical term is fully implicit. The limit of Δτ relative to Δt planned here is not needed; it
+  belongs to schemes that treat that term explicitly.
+- Memory: Qⁿ reuses the RK3 array, which the implicit modes allocate and did not use; Qⁿ⁻¹, ν̃ⁿ and ν̃ⁿ⁻¹
+  add 56 B/cell.
+- Restart files carry Qⁿ⁻¹, ν̃ⁿ⁻¹ and the last Δt (resumed runs are bitwise equal, also with another
+  partitioning). A steady RANS restart has none: the run starts at step 0, t = 0 with BDF1.
+- `les` and `rans` runs are bitwise unchanged.
+
+**Subiterations**
+- A step ends when both residuals have dropped by `tolerance` (1e-3) after at least 3 subiterations, or
+  are below `absolute_tolerance` (1e-8, above the ~2e-10 round-off floor of FP64), or at
+  `max_subiterations` (20). `run()` warns when steps end at the limit; `subiterations.dat` has every step.
+- **The pseudo-time CFL must be large** (`dual_time.cfl_start` 1e4, used instead of `rans.cfl_start`).
+  Δt is itself a local CFL of ~1e5 in y⁺ ≈ 1 cells, so with a CFL of 100 the pseudo-time term dominates the
+  diagonal and the subiterations stall: NACA 0012 II.7, SA, Δt = 0.05 during the start-up from the free
+  stream: not converged in 30 subiterations at CFL 100, 5 at 1e4 (FGMRES(10)).
+- **FGMRES is the solver to use.** The line relaxation converges on the laminar cylinder (6.7
+  subiterations against 3.0, 0.32 against 0.23 s/step on 128×80), but does not reach 1e-3 in 30
+  subiterations at any CFL on that SA case.
+- On the transonic NACA 0012 (M = 0.775, II.6, Δt = 0.05 c/U) GMRES(10) reduces the linear residual only to
+  ~0.65 of its value per cycle and needs 35 subiterations; GMRES(20) 13 (7.2 s/step, the cheapest) and the
+  multigrid preconditioner with m = 20 12 (9.5 s/step). C_L agrees to 6 digits between all of them.
+  On these small 2D grids multigrid does not pay off; to be repeated in 3D on the GPU.
+
+**Verification** (verification/README.md)
+- Temporal order on the isentropic vortex against SSP-RK3 on the same grid: 0.97 (BDF1), 2.00 (BDF2).
+- Unsteady SA MMS: second order in Δt for all variables, ν̃ included.
+- Cylinder at Re = 100, 256×160: St 0.1632 (about 0.164 extrapolated in grid and Δt), C_D 1.356, C_L amplitude 0.328.
+- 2DZP and NACA 0012 II.7 with large steps from the free stream reach the steady RANS forces to 1e-8.
+
+**Open**
+- URANS-SA OAT15A buffet onset and frequency (links to Phase 4): needs a grid or the airfoil coordinates.
+  `verification/naca0012_buffet.py` is an exploratory run on the TMR NACA 0012 grids, not a validation.
+- SA-RC uses the steady DS/Dt = u·∇S (logged as a warning); ∂S/∂t would need two more stored tensors.
+- An initial guess extrapolated in time, adaptive Δt, point probes, and time averages on resolved walls
+  (`wall{b}_{face}` in `stats.npz` exists for wall-modeled faces only).
+- GPU timing and a CPU/GPU comparison of a physical step (`gpu_check.py`).
 
 ### R7: DDES
 

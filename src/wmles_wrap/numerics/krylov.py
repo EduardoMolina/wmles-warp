@@ -182,16 +182,17 @@ def krylov_kernels(mp: MixedPrecision):
                 jfnk=k_jfnk, jfnk_t=k_jfnk_t, inv=k_inv, to_rhs=k_to_rhs)
 
 
-class FGMRES:
-    """Krylov workspace and solver attached to an ``ImplicitSolver`` (see module docstring)."""
+class KrylovSpace:
+    """Vectors (Q, or Q and nu tilde coupled), their partition-independent reductions and the
+    preconditioner of an ``ImplicitSolver``, shared by FGMRES and the LFD solver (numerics/lfd.py):
+    ``nv`` basis vectors V, ``nz`` vectors Z and one work vector w per sub-block."""
 
-    def __init__(self, imp):
+    def __init__(self, imp, nv: int, nz: int, jfnk: bool):
         self.imp = imp
         s = imp.s
         self.s, self.ng = s, s.ng
-        cfg = imp.cfg
-        self.m = m = cfg.krylov_restart
-        self.jfnk = cfg.krylov_matvec == "jfnk"
+        self.nv = nv
+        self.jfnk = jfnk
         self.turb = imp.turb if self.jfnk else None  # coupled (Q, nut) unknowns
         self.coupled = self.turb is not None
         self.K = krylov_kernels(imp.mp)
@@ -199,34 +200,32 @@ class FGMRES:
         f64 = wp.float64
         self.wv = wp.types.vector(5, f64)(*(1.0 / imp.ref))
         self.wnu = 1.0
-        self.iterations = 0
+        self.nsweeps = imp.cfg.krylov_sweeps or None  # line sweeps per preconditioner application
         self.sweeps = 0
-        self.drop = 1.0
-        self.stalled = False
         self.ws = {}
-        self.pbuf = {}  # parent-block buffers of per-line sums: (m + 1, N1, N2) over the off-line axes
+        self.pbuf = {}  # parent-block buffers of per-line sums: (nv, N1, N2) over the off-line axes
         for sid, L in imp.lines.items():
             sb = next(b for b in s.subs if b.id == sid)
             dev, pad = sb.device, sb.padded_shape_cells(self.ng)
             z = lambda shape, dt: wp.zeros(shape, dtype=dt, device=dev)  # noqa: E731
             o1, o2 = [a for a in range(3) if a != L.la]
-            w = dict(V=z((m + 1,) + pad, sp.vec5), Z=z((m,) + pad, sp.vec5), w=z(pad, sp.vec5),
-                     wc=z(pad, sp.scalar), dots=z((m + 1,) + L.dims, f64), lmax=z(L.dims, f64),
-                     coef=z(m + 1, f64), sl=(slice(sb.lo[o1], sb.lo[o1] + L.dims[0]),
+            w = dict(V=z((nv,) + pad, sp.vec5), Z=z((nz,) + pad, sp.vec5), w=z(pad, sp.vec5),
+                     wc=z(pad, sp.scalar), dots=z((nv,) + L.dims, f64), lmax=z(L.dims, f64),
+                     coef=z(nv, f64), sl=(slice(sb.lo[o1], sb.lo[o1] + L.dims[0]),
                                              slice(sb.lo[o2], sb.lo[o2] + L.dims[1])),
                      parent=sb.parent, n=sb.nc[L.la], nc=sb.nc, dev=dev)
             if self.coupled:
-                w.update(Vt=z((m + 1,) + pad, sp.scalar), Zt=z((m,) + pad, sp.scalar), wt=z(pad, sp.scalar),
+                w.update(Vt=z((nv,) + pad, sp.scalar), Zt=z((nz,) + pad, sp.scalar), wt=z(pad, sp.scalar),
                          n0=z(pad, rp.scalar), Rt0=z(sb.nc, rp.scalar), rhs_t=z(sb.nc, rp.scalar))
             else:  # unused placeholders for the optional nut arguments
-                w.update(Vt=z((m + 1, 1, 1, 1), sp.scalar), Zt=z((m, 1, 1, 1), sp.scalar), wt=z((1, 1, 1), sp.scalar))
+                w.update(Vt=z((nv, 1, 1, 1), sp.scalar), Zt=z((nz, 1, 1, 1), sp.scalar), wt=z((1, 1, 1), sp.scalar))
             if self.jfnk:
                 w["U0"] = z(pad, rp.vec5)
                 w["R0"] = z(sb.nc, rp.vec5)
             self.ws[sid] = w
             if sb.parent not in self.pbuf:
                 nn = sb.parent_nn
-                self.pbuf[sb.parent] = np.zeros((m + 1, nn[o1] - 1, nn[o2] - 1))
+                self.pbuf[sb.parent] = np.zeros((nv, nn[o1] - 1, nn[o2] - 1))
 
     # ---- vectors: (key of the mean-flow part, key of the nut part, index or None) ----------------
     def _get(self, w, vec):
@@ -276,20 +275,60 @@ class FGMRES:
         n = len(coef)
         for w in self.ws.values():
             if n:
-                w["coef"].assign(np.concatenate([coef, np.zeros(self.m + 1 - n)]))
+                w["coef"].assign(np.concatenate([coef, np.zeros(self.nv - n)]))
             b, bt = self._get(w, base)
             o, ot = self._get(w, out)
             wp.launch(self.K["combo"], dim=w["nc"],
                       inputs=[w[key], w[key + "t"], w["coef"], n, int(self.coupled), b, bt, float(alpha), self.ng],
                       outputs=[o, ot], device=w["dev"])
 
+    def set_weights(self) -> None:
+        """Weights of the inner product: 1 / dts per cell of the assembled operator, 1 / ref_c per
+        variable (nut scale: max |nut|, a max norm, independent of the partitioning)."""
+        if self.coupled:
+            nmax = max_abs(self.turb.nut.values(), self.ng, self.imp.mp.residual)
+            self.wnu = 1.0 / max(nmax, self.turb.nut_inf)
+        for sid, w in self.ws.items():
+            wp.launch(self.K["inv"], dim=w["nc"], inputs=[self.imp.lines[sid].dts, self.ng], outputs=[w["wc"]],
+                      device=w["dev"])
+
+    def save_state(self) -> None:
+        """Keep the current state and its residuals (R, R_nut) as the base of the JFNK products."""
+        for sid, w in self.ws.items():
+            wp.copy(w["U0"], self.s.U[sid])
+            wp.copy(w["R0"], self.imp.I.data[sid].R)
+            if self.coupled:
+                wp.copy(w["n0"], self.turb.nut[sid])
+                wp.copy(w["Rt0"], self.turb.R[sid])
+
+    def restore_state(self) -> None:
+        for sid, w in self.ws.items():
+            wp.copy(self.s.U[sid], w["U0"])
+            if self.coupled:
+                wp.copy(self.turb.nut[sid], w["n0"])
+
     # ---- operators ---------------------------------------------------------------------------
-    def precondition(self, j: int) -> None:
-        """Z[j] = M^-1 V[j]: line relaxations from zero with V[j] as right-hand side."""
-        imp, cfg = self.imp, self.imp.cfg
-        sw = cfg.krylov_sweeps if cfg.krylov_sweeps > 0 else None
+    def perturbed_residual(self, vec, eps: float) -> None:
+        """Residuals (``I.data[*].R``, ``turb.R``) at the saved state + eps ``vec``."""
+        imp, s, ng = self.imp, self.s, self.ng
+        rs = imp.mp.residual.scalar
+        for sid, d in imp.I.data.items():
+            w = self.ws[sid]
+            z, zt = self._get(w, vec)
+            wp.launch(self.K["perturb"], dim=d.sub.nc, inputs=[w["U0"], z, rs(eps), ng], outputs=[s.U[sid]],
+                      device=d.sub.device)
+            if self.coupled:
+                wp.launch(self.K["perturb_t"], dim=d.sub.nc, inputs=[w["n0"], zt, rs(eps), ng],
+                          outputs=[self.turb.nut[sid]], device=d.sub.device)
+        imp.I.rhs(imp.time, 0)
+        if self.coupled:
+            self.turb.residual()
+
+    def precondition(self, vec, j: int) -> None:
+        """Z[j] = M^-1 vec: line relaxations from zero with ``vec`` as right-hand side."""
+        imp, cfg, sw = self.imp, self.imp.cfg, self.nsweeps
         for sid, L in imp.lines.items():
-            wp.copy(L.rhs, self.ws[sid]["V"][j])
+            wp.copy(L.rhs, self._get(self.ws[sid], vec)[0])
             L.dq.zero_()
             L.dq2.zero_()
         if imp.mg is not None:  # rans.preconditioner: multigrid (one cycle, a fixed linear operator)
@@ -301,13 +340,24 @@ class FGMRES:
         if self.coupled:
             t = self.turb
             for sid, w in self.ws.items():
-                wp.launch(self.K["to_rhs"], dim=w["nc"], inputs=[w["Vt"][j], self.ng], outputs=[w["rhs_t"]],
+                wp.launch(self.K["to_rhs"], dim=w["nc"], inputs=[self._get(w, vec)[1], self.ng], outputs=[w["rhs_t"]],
                           device=w["dev"])
                 t.dn[sid].zero_()
                 t.dn2[sid].zero_()
             t.relax(cfg, cfg.smoother == "zebra", rhs={sid: w["rhs_t"] for sid, w in self.ws.items()}, sweeps=sw)
             for sid, w in self.ws.items():
                 wp.copy(w["Zt"][j], t.dn[sid])
+
+
+class FGMRES(KrylovSpace):
+    """Krylov workspace and solver attached to an ``ImplicitSolver`` (see module docstring)."""
+
+    def __init__(self, imp):
+        self.m = imp.cfg.krylov_restart
+        super().__init__(imp, self.m + 1, self.m, imp.cfg.krylov_matvec == "jfnk")
+        self.iterations = 0
+        self.drop = 1.0
+        self.stalled = False
 
     def matvec(self, j: int) -> None:
         """w = A Z[j]."""
@@ -330,16 +380,7 @@ class FGMRES:
         eps = imp.cfg.fd_epsilon / zmax
         rs = imp.mp.residual.scalar
         ct = imp.mp.solve.scalar(imp.I.bdf[0])
-        for sid, d in imp.I.data.items():
-            w = self.ws[sid]
-            wp.launch(self.K["perturb"], dim=d.sub.nc, inputs=[w["U0"], w["Z"][j], rs(eps), ng], outputs=[s.U[sid]],
-                      device=d.sub.device)
-            if self.coupled:
-                wp.launch(self.K["perturb_t"], dim=d.sub.nc, inputs=[w["n0"], w["Zt"][j], rs(eps), ng],
-                          outputs=[self.turb.nut[sid]], device=d.sub.device)
-        imp.I.rhs(imp.time, 0)
-        if self.coupled:
-            self.turb.residual()
+        self.perturbed_residual(("Z", "Zt", j), eps)
         for sid, d in imp.I.data.items():
             w, L, vol = self.ws[sid], imp.lines[sid], s.metrics[sid].vol
             wp.launch(self.K["jfnk"], dim=d.sub.nc,
@@ -358,19 +399,12 @@ class FGMRES:
         imp, ng, m = self.imp, self.ng, self.m
         self.sweeps = 0
         t = self.turb
-        if self.coupled:  # nut scale: max |nut| (a max norm: independent of the partitioning)
-            nmax = max_abs(t.nut.values(), ng, self.imp.mp.residual)
-            self.wnu = 1.0 / max(nmax, t.nut_inf)
+        self.set_weights()
+        if self.jfnk:
+            self.save_state()
         for sid, w in self.ws.items():
-            L = imp.lines[sid]
-            wp.copy(w["V"][0], L.rhs)
-            wp.launch(self.K["inv"], dim=w["nc"], inputs=[L.dts, ng], outputs=[w["wc"]], device=w["dev"])
-            if self.jfnk:
-                wp.copy(w["U0"], self.s.U[sid])
-                wp.copy(w["R0"], imp.I.data[sid].R)
+            wp.copy(w["V"][0], imp.lines[sid].rhs)
             if self.coupled:
-                wp.copy(w["n0"], t.nut[sid])
-                wp.copy(w["Rt0"], t.R[sid])
                 wp.launch(self.K["from_rhs"], dim=w["nc"], inputs=[t.R[sid], ng], outputs=[w["Vt"][0]],
                           device=w["dev"])
         V0, Wv, dq = ("V", "Vt", 0), ("w", "wt", None), ("dq", "dn", None)
@@ -386,7 +420,7 @@ class FGMRES:
         cs, sn = np.zeros(m), np.zeros(m)
         k = 0
         for j in range(m):
-            self.precondition(j)
+            self.precondition(("V", "Vt", j), j)
             self.matvec(j)
             h = self.dots(j + 1, Wv)
             self.combo("V", -h, Wv, 1.0, Wv)
@@ -423,10 +457,7 @@ class FGMRES:
             y = np.zeros(k)
             y[0] = beta
         if self.jfnk:
-            for sid, w in self.ws.items():
-                wp.copy(self.s.U[sid], w["U0"])
-                if self.coupled:
-                    wp.copy(t.nut[sid], w["n0"])
+            self.restore_state()
         self._ensure_dq_refs()
         self.combo("Z", y, dq, 0.0, dq)
         self.s.halo.exchange({sid: L.dq for sid, L in imp.lines.items()}, stages=(0,))

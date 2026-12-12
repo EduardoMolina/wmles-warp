@@ -755,8 +755,10 @@ class SAModel:
         self.relax(rcfg, zebra)
         self.update()
 
-    def assemble(self, cfl: float) -> None:
-        """Scalar line blocks from the state of the last Integrator.rhs; zeroes dnut."""
+    def assemble(self, cfl: float, c0: float | None = None) -> None:
+        """Scalar line blocks from the state of the last Integrator.rhs; zeroes dnut. ``c0``: coefficient
+        of V on the diagonal (default: the physical time derivative of the dual time stepping)."""
+        c0 = self.s.integrator.bdf[0] if c0 is None else c0
         s, ng = self.s, self.s.ng
         dw = s.wall_distance().d
         P = s.integrator.params
@@ -765,7 +767,7 @@ class SAModel:
             L, m = self.layout[sid], s.metrics[sid]
             wp.launch(self.k_assemble, dim=d.sub.nc,
                       inputs=[d.W, d.GU, self.nut[sid], d.mut, dw[sid], m.xc, m.Si, m.Sj, m.Sk, m.vol, self.fr1[sid],
-                              int(self.rc), rs(cfl), rs(s.integrator.bdf[0]), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode,
+                              int(self.rc), rs(cfl), rs(c0), ng, wp.vec3i(*d.sub.nc), L.la, L.fcode,
                               P],
                       outputs=[self.D[sid], self.L[sid], self.U[sid], self.C[sid]], device=d.sub.device)
             self.dn[sid].zero_()

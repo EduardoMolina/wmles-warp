@@ -425,6 +425,29 @@ class MotionCfg:
     ramp: float = 0.0  # C1 amplitude ramp over this many periods
 
 
+@dataclass
+class LfdCfg:
+    """Linearized frequency domain solver (numerics/lfd.py, harmonic.py), run in solver.mode: rans after the
+    steady (or static aeroelastic) solution: generalized aerodynamic forces of ``modes``."""
+
+    reduced_frequencies: list[float]  # omega k_length / U_inf (0: steady derivative)
+    k_length: float = 0.5  # nondimensional (0.5: semichord, with ref_length = chord)
+    modes: list[str] | None = None  # names of the perturbed modes (default: all)
+    # complex Krylov vectors per GMRES cycle; memory 2 (restart + 1) real vectors (24 B per cell and
+    # vector with SA and rans.solve_precision float32, i.e. 4.8 kB per cell with 100)
+    restart: int = 100
+    max_vectors: int = 1000  # per solve
+    tolerance: float = 1.0e-6  # relative drop of the true linear residual
+    # preconditioner: the first-order operator plus V / dtau (at this CFL) plus |s| V, relaxed by a fixed
+    # number of line sweeps, or one multigrid cycle for the mean flow (rans.multigrid.levels >= 1)
+    cfl: float = 1000.0
+    sweeps: int = 8
+    preconditioner: str = "lines"  # lines | multigrid
+    difference: str = "forward"  # Jacobian-free products: forward | central (twice the cost)
+    grid_epsilon: float = 1.0e-4  # largest node displacement of the grid derivatives (central differences)
+    steady: bool = True  # converge the steady state first (False: linearize about the restart file as it is)
+
+
 # force monitor columns (Solver.force_coefficients, forces.dat)
 FORCE_COLUMNS = ("Fx", "Fy", "Fz", "CL", "CD", "CS", "Mx", "My", "Mz", "CMx", "CMy", "CMz")
 VOLUME_FIELDS = ("rho", "u", "v", "w", "p", "T", "mach", "wall_distance", "nut", "mut")
@@ -474,6 +497,7 @@ class CaseConfig:
     aeroelastic: AeroelasticCfg | None = None
     modes: list[ModeCfg] = field(default_factory=list)
     motion: MotionCfg | None = None
+    lfd: LfdCfg | None = None
     case_dir: Path = field(default_factory=Path.cwd)
 
     @property
@@ -742,6 +766,23 @@ def _validate_modes(cfg: CaseConfig, choice) -> None:
         if a.reduced_frequency <= 0 or a.k_length <= 0 or a.ramp < 0:
             raise ConfigError("motion: need reduced_frequency, k_length > 0 and ramp >= 0")
         _validate_moving(cfg, "motion")
+    if cfg.lfd is not None:
+        a = cfg.lfd
+        if cfg.solver.mode != "rans":
+            raise ConfigError("lfd needs solver.mode: rans (it linearizes about the steady state)")
+        if not cfg.modes:
+            raise ConfigError("lfd needs modes")
+        if not a.reduced_frequencies or min(a.reduced_frequencies) < 0 or a.k_length <= 0:
+            raise ConfigError("lfd: need reduced_frequencies >= 0 (at least one) and k_length > 0")
+        if a.restart < 1 or a.max_vectors < 1 or a.sweeps < 1 or not 0 < a.tolerance < 1 or a.cfl <= 0:
+            raise ConfigError("lfd: need restart, max_vectors, sweeps >= 1, 0 < tolerance < 1 and cfl > 0")
+        if a.grid_epsilon <= 0:
+            raise ConfigError("lfd.grid_epsilon must be > 0")
+        choice(a.preconditioner, ("lines", "multigrid"), "lfd.preconditioner")
+        choice(a.difference, ("forward", "central"), "lfd.difference")
+        if a.preconditioner == "multigrid" and cfg.rans.multigrid.levels < 1:
+            raise ConfigError("lfd.preconditioner: multigrid needs rans.multigrid.levels >= 1")
+        _validate_moving(cfg, "lfd")
 
 
 def _validate_moving(cfg: CaseConfig, name: str) -> None:

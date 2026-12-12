@@ -542,14 +542,22 @@ class Solver:
     def run(self) -> None:
         """Run according to cfg.run: steps/t_end, output, restart cadence (solver.mode: les, urans),
         or the steady implicit iterations (solver.mode: rans), coupled with the beam when an
-        aeroelastic block is given."""
+        aeroelastic block is given and followed by the linearized frequency domain analysis of an lfd
+        block."""
         if self.cfg.solver.mode == "rans":
+            steady = self.cfg.lfd is None or self.cfg.lfd.steady
             if self.cfg.aeroelastic is not None:
                 from .aeroelastic import StaticAeroelastic
 
-                StaticAeroelastic(self).run()
-            else:
+                ae = StaticAeroelastic(self)  # with the shape and incidence of the restart file, if any
+                if steady:
+                    ae.run()
+            elif steady:
                 self.run_steady()
+            if self.cfg.lfd is not None:
+                from .harmonic import LfdAnalysis
+
+                LfdAnalysis(self).run()
             return
         cfg = self.cfg.run
         for history in (self.out_dir / n for n in ("forces.dat", "subiterations.dat", "motion.dat")):

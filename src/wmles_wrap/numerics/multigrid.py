@@ -199,11 +199,12 @@ class Multigrid:
         self.transfers = [Transfer(a, b) for a, b in zip(solvers[:-1], solvers[1:])]
         self.cfg = fine.cfg.multigrid
 
-    def assemble(self, cfl: float) -> None:
+    def assemble(self, cfl: float, c0: float | None = None) -> None:
         """Coarse states and operators at ``cfl`` from the fine U and the mu_t of the last
         ``Integrator.rhs``, finest first. The fine operator is the caller's (``assemble``); the
-        coarse right-hand sides are set by the cycle."""
-        c0 = self.operators[0].I.bdf[0]  # physical time derivative (dual time)
+        coarse right-hand sides are set by the cycle. ``c0``: coefficient of V on the diagonal (default:
+        the physical time derivative of the dual time stepping)."""
+        c0 = self.operators[0].I.bdf[0] if c0 is None else c0
         for tr, fine, op in zip(self.transfers, self.operators[:-1], self.operators[1:]):
             tr.restrict_state()
             op.assemble_operator(cfl, c0)

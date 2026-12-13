@@ -1,22 +1,21 @@
 # NACA 64A010 (NASA Ames model) pitching about 0.248 c, AGARD R-702 data set 2, CT case 6 (dynamic index 55):
 # M = 0.796, k = omega c / (2 U) = 0.202, amplitude 1.01 deg, transonic with a moving weak shock, no separation.
 #
-#   python verification/ct6.py [--data CP_FILE]       # steady state, LFD, first-harmonic C_p, C_L, C_M
+#   python verification/ct6.py       # steady state, LFD, first-harmonic C_p against agard_ct6_unsteady.dat, C_L, C_M
 #
-# Re_c = 12.56e6 and the mean angle -0.21 deg are the values commonly used for this case; the ERCOFTAC page
-# (UFR 2-03) rounds them to 1.3e7, 0 deg and k = 0.2002. Check them against the report. The tunnel temperature is
-# not published there; 300 K only enters Sutherland's law.
+# Conditions and data from table 2.10 of the report (experimental_results.png, transcribed in agard_ct6_*.dat).
+# The table has no temperature: 281 K follows from M, k, the frequency (34.4 Hz) and the chord (0.5 m), and gives
+# Re_c = 1.27e7 with Sutherland's law; the printed 1.30e7 is used.
 #
-# The grid is not in the repository. Expected: structured multiblock in chords, x streamwise from the leading
-# edge, y up, one cell in span (z). Change `file`, `ref_area` (chord x span), the axes and the patch names if
-# yours differs.
+# Grid (not in the repository): C-mesh in chords, 4 blocks (lower wake, lower surface, upper surface, upper wake),
+# 121k cells, wall on jmin, far field at 30 c, one cell in span (z, width 1). Symmetric section, t/c = 9.96 %.
 grid:
-  file: naca64a010.cgns
-  format: cgns
+  file: naca64a010_C.xyz
+  format: plot3d
 flow:
   mach: 0.796
-  reynolds: 12.56e+6
-  temperature: 300.0
+  reynolds: 1.30e+7
+  temperature: 281.0
   alpha: -0.21
   lift_axis: y
   ref_area: 1.0
@@ -31,19 +30,36 @@ solver: {mode: rans}
 rans:
   turbulence: sa
   linear_solver: fgmres
-  krylov_restart: 40
-  max_iterations: 3000
-  tolerance: 1.0e-09
+  krylov_restart: 60
+  krylov_sweeps: 8
+  # These CFL numbers are for the start from the half-grid solution (verification/ct6.py); from the free stream the
+  # shock needs cfl_max 200. Higher values stall GMRES, lower ones leave the wake cut (first cells 2e-6 c thick, up
+  # to 0.4 c long) unconverged for thousands of iterations: it holds nearly all of the residual.
+  cfl_start: 1000.0
+  cfl_max: 5000.0
+  max_iterations: 200
+  tolerance: 1.0e-08
+  force_convergence:
+    criteria:
+      - {field: CL, tolerance: 1.0e-6, window: 30}
+      - {field: CD, tolerance: 1.0e-7, window: 30}
+      - {field: CMz, tolerance: 1.0e-6, window: 30}
 boundaries:
-  - {patches: [Wall], type: wall}
-  - {patches: [Symmetry], type: slip}
-  - {patches: [Farfield], type: farfield}
+  - {faces: [jmin], block: [1, 2], type: wall}
+  - {faces: [jmax], type: farfield}
+  - {faces: [imin], block: 0, type: farfield}   # wake exit, x = 31c
+  - {faces: [imax], block: 3, type: farfield}
+  - {faces: [kmin, kmax], type: slip}
 modes:
   - {type: plunge}         # direction y: its generalized force is the lift
   - {type: pitch, center: [0.248, 0.0, 0.0]}
 lfd:
-  reduced_frequencies: [0.0, 0.202]
+  reduced_frequencies: [0.202]
   modes: [pitch]
+  restart: 200
+  sweeps: 16
+  max_vectors: 1200
+  tolerance: 1.0e-5        # the forces keep 4 to 5 digits from 3e-5 on
 run: {log_every: 20}
 output: {dir: out_ct6}
 parallel: {devices: auto, partitions: auto}

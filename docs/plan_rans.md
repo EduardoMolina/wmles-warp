@@ -1057,11 +1057,19 @@ state for a p-k flutter analysis, as FUN3D's LFD (training session 11, 2023; NTR
   frequencies about the Case 2a shape), `verification/lfd_flutter.py` and the resumable GPU-node script
   `verification/lfd_flutter_gpu.sh`. Production run open. Its steady state stalls near a residual drop of
   1e-5 (open R5 item), and the GAFs carry that error.
-- M7, open until the grids are supplied: BSCW, AePW-2 Case 2
+- M7, open (the BSCW grid is still missing): BSCW, AePW-2 Case 2
   ([cases/bscw/case_lfd.yaml](../cases/bscw/case_lfd.yaml); experiment 168.8 psf, FUN3D/SFE 152.95 psf) and
   NACA 64A010, AGARD CT6 ([cases/naca64a010/case_ct6.yaml](../cases/naca64a010/case_ct6.yaml),
-  `verification/ct6.py`, which also needs the R-702 tables). Both scripts run end to end on a TMR NACA 0012
-  grid in place of the missing ones.
+  `verification/ct6.py`). Both scripts run end to end on a TMR NACA 0012 grid. For CT6 the grid (4-block C-mesh,
+  121k cells) and the R-702 table 2.10 data (`agard_ct6_steady.dat`, `agard_ct6_unsteady.dat`) are in place and
+  the case has run: C_L 5.352 − 2.134i per radian; C_p follows the data away from the shock, while the linear shock
+  peaks are 3.5 to 5.5 times the measured ones (finite amplitude; [verification/README.md](../verification/README.md)).
+  - Transonic steady start: the shock forms with `cfl_max` 200 and a *loose* linear solver (40 vectors, 4 sweeps; 60
+    and 8 never settled), on a grid with every other line. The CFL of 5000 then converges the wake.
+  - The slow part is the wake cut: cells 2e-6 c thick on both sides of a block interface, whose line solves are only
+    coupled through the halo exchange. Lines joined across such an interface should remove it, for the steady
+    solver and for the LFD preconditioner. Open.
+  - Open: forced-motion URANS at 1.01°, mean angle 0°.
 
 **Step 2: general surface → volume operator for R9**
 - The same IDW, as a Warp function of the surface displacement.

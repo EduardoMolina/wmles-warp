@@ -26,4 +26,6 @@ cases/bscw/*.p3d
 cases/bscw/out*/
 cases/naca64a010/*.cgns
 cases/naca64a010/*.p3d
+cases/naca64a010/*.xyz
 cases/naca64a010/out*/
+docs/_build/

@@ -303,6 +303,41 @@ reference value). The steady state stopped at 400 iterations with a residual dro
 | 0.4 | 3.965 + 1.302i | 4.090 + 1.791i | 0.125 − 0.480i | 0.094 − 0.628i | −0.071 − 2.936i | 0.176 − 3.142i |
 | 0.8 | 3.049 + 3.799i | 3.062 + 4.567i | 0.375 − 0.989i | 0.377 − 1.257i | 2.293 − 5.078i | 2.850 − 5.571i |
 
+### LFD on the NACA 64A010, AGARD CT case 6 (`ct6.py --plot`)
+
+M 0.796, Re 1.30e7, α_m −0.21°, pitch about 0.248 c at k = 0.202, amplitude 1.01° in the experiment (AGARD R-702,
+table 2.10, transcribed in `cases/naca64a010/agard_ct6_*.dat`). C-mesh with 120 320 cells, SA, van Albada.
+
+| | C_L | C_M about 0.25 c | C_D |
+|---|---|---|---|
+| steady, 120 320 cells | −0.0467 | 0.0039 | 0.00787 |
+| steady, every other grid line (30 080) | −0.0461 | 0.0041 | 0.00838 |
+
+Harmonic per radian, C_M about the pitch axis (0.248 c), nose up:
+
+| | C_L | C_M |
+|---|---|---|
+| LFD, 120 320 cells | 5.352 − 2.134i | −0.425 − 0.435i |
+| LFD, 30 080 cells | 5.398 − 2.130i | −0.464 − 0.423i |
+
+![CT6](results/lfd_naca64a010_ct6.png)
+
+- *Away from the shock* (x/c < 0.41 or > 0.6) the rms difference from the measured harmonic is 0.49 (Re) and 0.67 (Im)
+  per radian, for data of rms 2.6 and 2.9. The largest differences are in Im near the nose (x/c < 0.15): 13 to 21 % low on the
+  upper side, 24 to 37 % low on the lower one.
+- *At the shock* the linear peaks (45 and 68 per radian, about 0.013 c wide) are far above the measured 12 to 13. The
+  solution implies a shock motion of about ±0.07 to 0.09 c at 1.01°, several times the width of the peak, so the
+  experiment is not linear there. The steady shock profile moved by that amount has a first harmonic of 6 (upper) and
+  13 (lower) per radian. That is an estimate; forced-motion URANS at 1.01° would test it.
+- *Steady C_p*: the computed upper shock is at x/c 0.44, the lower one at 0.49; the measured C_p puts both near or aft
+  of 0.49. The measured sides nearly coincide ahead of the shock, the computed ones differ by about 0.1: the data look
+  like a mean angle closer to 0° than −0.21° (or a section that is not quite symmetric).
+- *Convergence*: the steady run stopped at 200 iterations with a residual drop of 8e-5 (relative to the injected
+  state), C_L and C_M constant to 1e-6. On the half grid nearly all of the remaining residual is in the first cells
+  at the wake cut. The LFD solution stopped at 1200 vectors and 1.3e-5 (3982 s, CPU); on the half grid C_L and C_M
+  changed by less than 2e-4 between 3.4e-5 and 1.1e-5. This steady run used 150 half-grid iterations; `ct6.py` now
+  adds 100 at the CFL of the case, which gives the fine grid a better start.
+
 ### CRM L1 (`lfd_flutter.py`)
 
 Smoke test only, not a result: 300 steady iterations on the jig shape (C_L 0.566 and still moving by ±0.004,

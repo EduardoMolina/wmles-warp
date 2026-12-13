@@ -64,3 +64,12 @@ Limits
 * Forces and surface output add up all wall faces. On overlapping walls they are counted twice (O5 will weight
   them).
 * The wall distance is the distance to the nearest wall face of any grid.
+
+Examples
+--------
+
+``verification/overset_naca0012.py`` builds an overset NACA 0012: the inner part of a TMR C-grid, cut into three
+blocks (lower wake, airfoil, upper wake) whose outer faces and wake ends are overset, in a stretched Cartesian
+background. On the finest level run (family II.5) its forces are within 0.03 % (C_L) and 0.4 % (C_D) of the
+point-matched grid. ``verification/mms_order.py --overset`` measures the order of accuracy across overset
+boundaries (second order in L2). Results: ``verification/README.md``.

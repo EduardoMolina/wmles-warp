@@ -345,3 +345,37 @@ residual drop 1.5e-5), first beam mode (41.2 Hz), k = 0.1, tolerance 1e-3: 43 ve
 (0.64 M cells), GAF₁₁ = −1.456 − 0.724i. The signs are physical: bending up unloads the swept wing, and the motion is
 damped. The volume displacement of the mode (IDW) takes 165 s and the right-hand side 52 s. The production run is
 `bash verification/lfd_flutter_gpu.sh`.
+
+## R10: overset grids
+
+| Study | Script / test | Result |
+|---|---|---|
+| Connectivity: trilinear inversion, donor search vs brute force, hole cutting (mirror, extrusion), cylinder O-grid in a background, overlapping Cartesian blocks, near-wall projection | `tests/test_overset.py` | no orphans; linear fields exact at the receivers; donor stencils of field cells only; projected near-wall donors within 1 % of the wall distance |
+| Solver integration: free stream, linear exactness, idempotent ghost fill, partitioning and staged (multi-device) path, frozen receivers and holes (explicit, implicit, SA + JFNK) | `tests/test_overset_solver.py` | free stream to 1e-12; linear fields to 1e-11; bitwise equal for 1/2/3 partitions and the staged path; zero corrections at receivers and holes |
+| Unsteady Navier–Stokes MMS on a background box with a finer patch rotated about z and x (six overset faces), explicit, 3 partitions | `mms_order.py --overset` | see below |
+| TMR NACA 0012, α = 10°, SA: inner family II C-grid in a Cartesian background vs the point-matched grid of the same level | `overset_naca0012.py` | see below |
+
+MMS (`mms_order.py --overset`; background n³ on [0, 1]³, patch n³ on a cube of side 0.4, dt = 0.02/n),
+L2 order of ρ, u, v, w, p between n = 16 and 32: 1.96, 2.12, 2.10, 2.07, 2.03 (Roe dissipation:
+1.94–2.13). L∞ orders are 1.30–2.26, against 1.54–2.34 on the point-matched two-block MMS; the
+maximum p error moves from the background's Dirichlet boundary (n = 16) to a patch edge cell next to
+its receiver ghosts (n = 32).
+
+NACA 0012 (`overset_naca0012.py --levels 7,6,5`): the near-body grid is the family II.level C-grid
+up to 0.5 c from the wall and x = 1.5 c in the wake (three blocks, the wake cut a 1-to-1 interface),
+in a Cartesian background with core spacing 0.0667 · 2^(level−6) c on [−0.8, 1.8] × [−0.8, 0.8],
+stretched by 1.15 to ±500 c. SA, `roe_muscl` unlimited, relaxation (as `sa_naca0012.py`). Every run
+converged to a residual drop below 5e-12 with no orphans:
+
+| level | near-body + background cells | receivers / holes | iterations (matched) | C_L overset | matched | C_D overset | matched | C_Dp overset | matched | C_Dv overset | matched | C_m overset | matched |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| II.7 | 1 548 + 11 118 | 64 / 32 | 444 (356) | 1.03847 | 1.05431 | 0.024611 | 0.024391 | 0.019269 | 0.019003 | 0.005341 | 0.005387 | 0.00270 | 0.00283 |
+| II.6 | 6 192 + 17 236 | 146 / 290 | 429 (321) | 1.07752 | 1.08261 | 0.015084 | 0.014725 | 0.009092 | 0.008728 | 0.005992 | 0.005997 | 0.00631 | 0.00638 |
+| II.5 | 24 768 + 29 704 | 374 / 1 576 | 428 (418) | 1.08747 | 1.08715 | 0.012769 | 0.012719 | 0.006642 | 0.006596 | 0.006127 | 0.006124 | 0.00710 | 0.00713 |
+
+The overset − matched difference falls from −0.0158 to −0.0051 to +0.0003 in C_L and is below the
+level-to-level change of the matched results at every level (C_L II.6 → II.5: 0.0045; C_D: 0.0020).
+On II.5 it is 0.03 % in C_L, 0.4 % in C_D and 0.3 % in C_m. The C_D difference is pressure drag
+on every level (viscous drag within 0.9 %, 0.08 %, 0.05 %); its source (the outer field and the wake
+beyond 1.5 c are resolved by a different grid) has not been isolated. CPU, one core: II.5 284 s
+(matched 204 s).

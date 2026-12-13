@@ -2,7 +2,12 @@
 implicit solver, FGMRES and SA): free stream preserved across the overset boundaries, linear
 fields interpolated exactly at the receivers, an idempotent ghost fill, holes and receivers
 never updated (zero line corrections), results bitwise independent of the partitioning and of
-the staged (multi-device) exchange path, iblank in the volume output, and config validation."""
+the staged (multi-device) exchange path, iblank in the volume output, and config validation.
+O3: second-order L2 convergence of a manufactured solution on a background with an overlapping
+rotated patch (verification/mms_order.py --overset)."""
+
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -12,6 +17,10 @@ from wmles_wrap.grid.overset import FIELD, HOLE, RECEIVER
 from wmles_wrap.io.plot3d import write_plot3d
 from wmles_wrap.parallel.overset import OversetExchanger
 from wmles_wrap.solver import Solver
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
+
+from mms_order import run_mms_overset  # noqa: E402
 
 DZ = 0.05
 
@@ -203,3 +212,10 @@ def test_config_validation(tmp_path):
         config_from_dict({**ovs, "overset": {"fringe": 3}}, case_dir=tmp_path)
     with pytest.raises(ConfigError, match="axis"):
         config_from_dict({**ovs, "overset": {"mirror": [{"axis": "w"}]}}, case_dir=tmp_path)
+
+
+def test_mms_overset_second_order():
+    """Navier-Stokes manufactured solution, explicit: the overset fringe keeps L2 second order."""
+    e8, e16 = run_mms_overset(8), run_mms_overset(16)
+    for v in e8:
+        assert np.log2(e8[v][0] / e16[v][0]) > 1.85, v

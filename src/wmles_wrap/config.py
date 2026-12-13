@@ -38,6 +38,10 @@ class GridCfg:
     # information (nmf or cgns), blocks are split so that every patch covers whole faces, and
     # boundaries can select faces by patch label (boundaries[].patches).
     nmf: str | None = None
+    # OVERFLOW run.0.inp (plot3d only, e.g. with an OVERFLOW grid.in): its $BCINP ranges become BC
+    # patches labelled ibtyp<n> (ibtyp5 viscous wall, ibtyp1 the symmetry plane of the Ames DPW-8
+    # grids); the first GRDNAM groups are the grid.in grids in order
+    overflow: str | None = None
     base: str | None = None  # cgns: CGNSBase_t name (default: the first base)
     scale: float | None = None  # coordinates are divided by flow.ref_length unless overridden
     extrude: ExtrudeCfg | None = None
@@ -548,6 +552,13 @@ class CaseConfig:
         return p if p.is_absolute() else self.case_dir / p
 
     @property
+    def overflow_path(self) -> Path | None:
+        if self.grid.overflow is None:
+            return None
+        p = Path(self.grid.overflow)
+        return p if p.is_absolute() else self.case_dir / p
+
+    @property
     def grid_scale(self) -> float:
         return self.grid.scale if self.grid.scale is not None else 1.0 / self.flow.ref_length
 
@@ -623,10 +634,13 @@ def _validate(cfg: CaseConfig) -> None:
     choice(cfg.grid.format, ("plot3d", "cgns"), "grid.format")
     if cfg.grid.nmf is not None and cfg.grid.format != "plot3d":
         raise ConfigError("grid.nmf is only used with grid.format: plot3d")
+    if cfg.grid.overflow is not None and (cfg.grid.format != "plot3d" or cfg.grid.nmf is not None):
+        raise ConfigError("grid.overflow is only used with grid.format: plot3d, without grid.nmf")
     if cfg.grid.base is not None and cfg.grid.format != "cgns":
         raise ConfigError("grid.base is only used with grid.format: cgns")
-    if cfg.grid.extrude is not None and (cfg.grid.nmf is not None or cfg.grid.format == "cgns"):
-        raise ConfigError("grid.extrude cannot be combined with patch information (grid.nmf or cgns)")
+    if cfg.grid.extrude is not None and (cfg.grid.nmf is not None or cfg.grid.overflow is not None
+                                         or cfg.grid.format == "cgns"):
+        raise ConfigError("grid.extrude cannot be combined with patch information (grid.nmf, grid.overflow or cgns)")
     choice(cfg.numerics.precision, ("float32", "float64"), "numerics.precision")
     choice(cfg.numerics.flux, ("keep_pe", "roe_muscl"), "numerics.flux")
     choice(cfg.numerics.limiter, ("van_albada", "none"), "numerics.limiter")

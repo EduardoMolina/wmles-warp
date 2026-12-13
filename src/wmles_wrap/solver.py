@@ -31,6 +31,7 @@ from .grid.wall_distance import WallDistance, compute_wall_distance, wall_faces
 from .io.cgns import read_cgns
 from .io.extrude import extrude_block
 from .io.nmf import read_nmf
+from .io.overflow import read_overflow_inp
 from .io.output import SnapshotWriter
 from .io.plot3d import read_plot3d
 from .io.restart import read_restart, write_restart
@@ -44,7 +45,7 @@ log = logging.getLogger("wmles_wrap")
 
 
 def load_grid(cfg: CaseConfig) -> SplitGrid:
-    """Read, split at patches (NMF/CGNS), scale, extrude and orient (right-handed) the parent
+    """Read, split at patches (NMF/OVERFLOW/CGNS), scale, extrude and orient (right-handed) the parent
     grid blocks. Returns the blocks with the patch labels of their faces."""
     if cfg.grid.format == "cgns":
         blocks, patches, _ = read_cgns(cfg.grid_path, base=cfg.grid.base)
@@ -53,6 +54,9 @@ def load_grid(cfg: CaseConfig) -> SplitGrid:
         blocks = read_plot3d(cfg.grid_path)
         if cfg.nmf_path is not None:
             grid = split_at_patches(blocks, read_nmf(cfg.nmf_path, [b.shape[:3] for b in blocks]))
+        elif cfg.overflow_path is not None:
+            inp = read_overflow_inp(cfg.overflow_path, [b.shape[:3] for b in blocks])
+            grid = split_at_patches(blocks, inp.patches)
         else:
             grid = unsplit(blocks)
     for b, x in enumerate(grid.blocks):

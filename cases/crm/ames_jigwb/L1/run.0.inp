@@ -1,0 +1,1460 @@
+$GLOBAL
+    RESTRT = .F., NSTEPS =    10,  NSAVE = 100,
+    MULTIG = .T.,   FMG = .T.,   FMGCYC = 100,100,
+    NQT = 102,   NFOMO = 10,
+    $END
+
+$FLOINP
+    FSMACH = 0.85, REFMACH = 0.85, ALPHA = 0.0, BETA = 0.0,
+    REY = 18129.08, TINF = 508.0, GAMINF = 1.4,
+    $END
+$VARGAM $END
+
+$OMIGLB
+   IRUN = 2, LFRINGE = 2, I6DOF = 0,
+   $END
+
+$DCFGLB
+   DQUAL = 0.5, MORFAN = 1, NORFAN =  25,
+   $END
+
+$GBRICK
+   OBGRIDS = .T., DS = 8.14387, DFAR = 120000.0, I_YMIN = 1, P_YMIN = 0.0,
+   $END
+
+$BRKINP
+   $END
+
+$GROUPS $END
+
+$XRINFO
+   IDXRAY = 1, IGXBEG = -1, IGXEND = -1, XDELTA =    33.0,
+   $END
+
+$GRDNAM
+    NAME = 'G-1',
+    $END
+$NITERS $END
+$METPRM
+    IRHS = 0,   ILHS = 2,   IDISS = 3,
+    $END
+$TIMACU
+    ITIME = 1,  DT = 0.5,   CFLMIN = 2.0,   CFLMAX = 0.0,
+    $END
+$SMOACU
+    DIS2 = 2.0,   DIS4 = 0.04,   SMOO = 1.0,
+    $END
+$VISINP
+    VISC = .T.,   CFLT = 4.0,
+    $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-2',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-3',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-4',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-5',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-6',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-7',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-8',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-9',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-10',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-11',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-12',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-13',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-14',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-15',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-16',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-17',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-18',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-19',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-20',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-21',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-22',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-23',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-24',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-25',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-26',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-27',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-28',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-29',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-30',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-31',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-32',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-33',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-34',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-35',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-36',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-37',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-38',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-39',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-40',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-41',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-42',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-43',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-44',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-45',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-46',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-47',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-48',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-49',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-50',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-51',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-52',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-53',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-54',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-55',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-56',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-57',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-58',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-59',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-60',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-61',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,  1,
+    IBDIR =  3,  2,
+    JBCS  =  1,  1,
+    JBCE  = -1, -1,
+    KBCS  =  1,  1,
+    KBCE  = -1,  1,
+    LBCS  =  1,  1,
+    LBCE  =  1, -1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-62',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-63',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-64',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-65',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-66',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'G-67',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP
+    IBTYP =  5,
+    IBDIR =  3,
+    JBCS  =  1,
+    JBCE  = -1,
+    KBCS  =  1,
+    KBCE  = -1,
+    LBCS  =  1,
+    LBCE  =  1,
+    $END
+$SCEINP $END
+$SIXINP $END
+
+$GRDNAM
+    NAME = 'Off-Body',
+    $END
+$NITERS $END
+$METPRM $END
+$TIMACU $END
+$SMOACU $END
+$VISINP $END
+$BCINP $END
+$SCEINP $END
+$SIXINP $END
+

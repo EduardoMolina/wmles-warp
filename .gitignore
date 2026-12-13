@@ -29,3 +29,8 @@ cases/naca64a010/*.p3d
 cases/naca64a010/*.xyz
 cases/naca64a010/out*/
 docs/_build/
+cases/crm/ames_jigwb/*.tar
+cases/crm/ames_jigwb/**/grid.in
+cases/crm/ames_jigwb/**/XINTOUT
+cases/crm/ames_jigwb/**/xrays.in
+cases/crm/ames_jigwb/out*/

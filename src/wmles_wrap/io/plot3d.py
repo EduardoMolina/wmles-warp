@@ -7,7 +7,7 @@ Supports the common variants, detected automatically:
   * single / double precision
   * multi-block or single-block ("whole") files
   * 2D (ni, nj) or 3D (ni, nj, nk) dimensions
-  * optional IBLANK arrays (read and discarded)
+  * optional IBLANK arrays (discarded by ``read_plot3d``, returned by ``read_plot3d_iblank``)
 
 Blocks are returned as arrays of node coordinates with shape (ni, nj, nk, 3), using
 Fortran (i fastest) ordering of the file mapped to numpy index [i, j, k].
@@ -44,18 +44,24 @@ def _fortran_records(buf: bytes, endian: str) -> list[bytes] | None:
     return recs if recs else None
 
 
-def _decode_block(data: bytes, dims: tuple[int, int, int], endian: str) -> np.ndarray:
+def _decode_block(data: bytes, dims: tuple[int, int, int], endian: str) -> tuple[np.ndarray, np.ndarray | None]:
+    """Node coordinates (ni, nj, nk, 3) float64 and the IBLANK (ni, nj, nk) int32 or None."""
     npts = dims[0] * dims[1] * dims[2]
     nbytes = len(data)
     for real, iblank in ((8, False), (4, False), (8, True), (4, True)):
         if nbytes == npts * (3 * real + (4 if iblank else 0)):
             arr = np.frombuffer(data, dtype=f"{endian}f{real}", count=3 * npts)
             arr = arr.reshape(3, dims[2], dims[1], dims[0])  # Fortran order: i fastest
-            return np.ascontiguousarray(arr.transpose(3, 2, 1, 0)).astype(np.float64)
+            x = np.ascontiguousarray(arr.transpose(3, 2, 1, 0)).astype(np.float64)
+            ib = None
+            if iblank:
+                ib = np.frombuffer(data, dtype=f"{endian}i4", count=npts, offset=3 * real * npts)
+                ib = np.ascontiguousarray(ib.reshape(dims[2], dims[1], dims[0]).transpose(2, 1, 0)).astype(np.int32)
+            return x, ib
     raise Plot3DError(f"block record of {nbytes} bytes does not match dims {dims}")
 
 
-def _read_fortran(recs: list[bytes], endian: str) -> list[np.ndarray]:
+def _read_fortran(recs: list[bytes], endian: str) -> list[tuple[np.ndarray, np.ndarray | None]]:
     i4 = f"{endian}i4"
     first = np.frombuffer(recs[0], dtype=i4)
     candidates = []
@@ -82,7 +88,7 @@ def _read_fortran(recs: list[bytes], endian: str) -> list[np.ndarray]:
     raise Plot3DError("could not interpret Fortran record layout as Plot3D grid")
 
 
-def _read_raw(buf: bytes, endian: str) -> list[np.ndarray]:
+def _read_raw(buf: bytes, endian: str) -> list[tuple[np.ndarray, np.ndarray | None]]:
     i4 = f"{endian}i4"
     ints = np.frombuffer(buf[: min(len(buf), 4 * 4096)], dtype=i4)
     layouts = []
@@ -119,7 +125,7 @@ def _is_formatted(buf: bytes) -> bool:
     return len(head) > 0 and all(c in _TEXT_BYTES for c in head)
 
 
-def _read_formatted(buf: bytes) -> list[np.ndarray]:
+def _read_formatted(buf: bytes) -> list[tuple[np.ndarray, np.ndarray | None]]:
     """Formatted (ASCII) Plot3D, whitespace separated, Fortran D exponents allowed. 2D files
     may carry two coordinates (x, y; z = 0) or three."""
     text = buf.decode("ascii").translate(str.maketrans("dD", "eE"))
@@ -156,15 +162,29 @@ def _read_formatted(buf: bytes) -> list[np.ndarray]:
                 for d, n in zip(dims, npts):
                     xyz = np.zeros((3, n))
                     xyz[:nc] = vals[pos : pos + nc * n].reshape(nc, n)
+                    iblank = None
+                    if ib:
+                        iblank = vals[pos + nc * n : pos + (nc + 1) * n].astype(np.int32)
+                        iblank = np.ascontiguousarray(iblank.reshape(d[2], d[1], d[0]).transpose(2, 1, 0))
                     pos += n * (nc + ib)
                     arr = xyz.reshape(3, d[2], d[1], d[0])  # Fortran order: i fastest
-                    out.append(np.ascontiguousarray(arr.transpose(3, 2, 1, 0)))
+                    out.append((np.ascontiguousarray(arr.transpose(3, 2, 1, 0)), iblank))
                 return out
     raise Plot3DError("could not interpret formatted Plot3D layout")
 
 
 def read_plot3d(path: str | Path) -> list[np.ndarray]:
     """Read a Plot3D grid (binary or formatted). Returns a list of (ni, nj, nk, 3) float64 arrays."""
+    return [x for x, _ in _read(path)]
+
+
+def read_plot3d_iblank(path: str | Path) -> list[np.ndarray | None]:
+    """The IBLANK of every block of a Plot3D grid: (ni, nj, nk) int32 arrays, None for blocks
+    stored without one (e.g. an OVERFLOW ``grid.in``: 1 field, 0 hole, < 0 fringe)."""
+    return [ib for _, ib in _read(path)]
+
+
+def _read(path: str | Path) -> list[tuple[np.ndarray, np.ndarray | None]]:
     buf = Path(path).read_bytes()
     if _is_formatted(buf):
         try:

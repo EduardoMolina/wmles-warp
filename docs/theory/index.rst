@@ -20,6 +20,7 @@ from the code, and links to functions are checked when the manual is built.
    unsteady
    structures
    lfd_flutter
+   overset
 
 .. toctree::
    :maxdepth: 1

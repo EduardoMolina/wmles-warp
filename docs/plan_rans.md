@@ -29,7 +29,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R7 | DDES / IDDES | not started |
 | R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1), the coupling loop with a C_L driver and the NASTRAN SOL 101/103 verification done; `rans-r6` merged; moving-grid URANS and motion modes done, linearized frequency domain (LFD) solver, generalized aerodynamic forces and p-k flutter done; open: the CRM Case 2a run, the CRM GAFs and flutter (GPU node), BSCW (grid to be supplied), forced-motion URANS of the NACA 64A010 CT6 |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
-| R10 | Chimera (overset) grids for wing/fuselage/tail configurations | started (branch `rans-r10` from `rans-r8`): O0 done (the OVERFLOW files of the NASA Ames DPW-8 jig wing-body L1 decoded and read: `grid.overflow`, `io/overflow.py`); O1 (hole cutting, donor search) next |
+| R10 | Chimera (overset) grids for wing/fuselage/tail configurations | started (branch `rans-r10` from `rans-r8`): O0 done (the OVERFLOW files of the NASA Ames DPW-8 jig wing-body L1 decoded and read: `grid.overflow`, `io/overflow.py`); O1 done (`grid/overset.py`: hole cutting, overlap minimization, donor search with near-wall projection); O2 (solver integration) next |
 
 ## Hardware
 
@@ -1164,11 +1164,23 @@ So all connectivity is computed here, cell-centered (OVERFLOW is node-based), an
 grids are generated here too.
 
 **Design**
-- Cells are field (1), hole (0) or receiver (−1).
-- Receivers are the ghost cells of `overset` faces and `fringe_layers` (2) layers of field cells
-  around holes.
-- Each receiver interpolates trilinearly (in float64, stored in the run precision) in a dual hex
-  of 8 donor cell centroids. All of them are field cells or physical-boundary ghosts.
+- Cells are field (1), hole (0) or receiver (−1). A grid is a group of blocks joined by
+  interfaces; donors always come from another grid.
+- Holes:
+  - cut by components (wall faces + owned blocks) with the generalized winding number, closed
+    by symmetry mirrors; 2D extrusions are stretched along the span;
+  - optionally enlarged by `hole_offset` (OVERFLOW's XDELTA);
+  - or imported: the hole columns of an OVERFLOW `grid.in` (IBLANK 0), used for the CRM
+    near-body grids, whose wing and fuselage surfaces are not closed separately.
+- Overlap minimization (implicit hole cutting): a cell with a smaller donor than itself
+  (`size_ratio`) is an optional receiver.
+- Receivers are the non-field cells and overset-face ghosts within L1 index distance 2 of a
+  field cell, which is exactly the residual stencil. A fixed-point iteration returns optional
+  receivers to the field until every receiver has a stencil of field cells. Orphans take the
+  nearest field cell, with a warning.
+- Each receiver interpolates trilinearly (weights in float64, stored in the run precision) in a
+  dual hex of 8 donor cell centroids, found with a k-d tree, a stencil walk and Newton. All
+  significant stencil cells are field cells, or BC or interface ghosts of field cells.
 - The interpolation is a ghost-filling stage after halo stages 1, 2, built like the halo pairs.
   A receiver is listed in every sub-block that holds a copy of it, so no exchange follows.
 - Receivers and holes are never updated (identity rows in the line operator), and they are left
@@ -1179,12 +1191,22 @@ grids are generated here too.
 | Stage | Content | Status |
 |---|---|---|
 | O0 | Format of the Ames files, `io/overflow.py` (run.0.inp → BC patches `ibtyp<n>`, MIXSUR, XINTOUT, X-rays), `grid.overflow` | done |
-| O1 | `grid/overset.py`: component hole cutting (`wp.Mesh` sign query, symmetry mirrored), receivers, donor search (KD-tree + stencil walk + Newton), orphan report | next |
-| O2 | Solver integration: `overset` BC, `overset:` config, `OversetExchanger` (W, ν̃, μ_t), masks in the explicit update, line assembly, FGMRES, norms; iblank output | |
+| O1 | `grid/overset.py`: component hole cutting (generalized winding number, symmetry mirrored), imported OVERFLOW hole columns, overlap minimization, L1 fringe iteration, donor search (k-d tree + stencil walk + Newton in a Warp kernel), near-wall projection, orphan report | done |
+| O2 | Solver integration: `overset` BC, `overset:` config, `OversetExchanger` (W, ν̃, μ_t), masks in the explicit update, line assembly, FGMRES, norms; iblank output | next |
 | O3 | 2D verification: unit tests (linear exactness, free-stream preservation, partition independence), MMS order with an overlapping patch, TMR NACA 0012 inner C-grid + Cartesian background vs point-matched | |
 | O4 | OVERFLOW-style off-body bricks (`grid/offbody.py`): lattice-aligned bricks per level, 2:1 between levels, same-level bricks point-matched | |
 | O5 | Overlapping walls in forces and surface output: face weights from MIXSUR subsets/priorities, or finer face wins; wetted-area check | |
 | O6 | CRM jig wing-body L1 on the GPU node; hole/fringe comparison with XINTOUT; forces vs the point-matched L1 and DPW-8 OVERFLOW | |
+
+O1 on the 67 Ames near-body grids (CPU, no off-body grids yet): 7.84 M cells, 1.45 M imported hole
+cells. With the near-wall projection (`wall_gap` 1 in) it takes 205 s (134 s of donor search), and
+the fringe iteration converges in 23 passes.
+- 172 k orphans are ghosts beyond the outer faces, waiting for the off-body bricks (O4).
+- 11 k orphans are near the wall (3.9 k interior, 7.5 k lateral ghosts), against 58 k interior ones
+  without the projection. Almost all have a donor wall within the gap and angle, but none has a
+  geometric candidate. Their projected points fall outside the other grids, or the stencils touch
+  imported hole columns or receiver ghosts at grid edges. OVERFLOW reports 3 orphans for this
+  system. To diagnose in O6, against the XINTOUT fringes.
 
 Later: overset on multigrid coarse levels, donor search on deforming or moving grids (R8, LFD),
 the transposed interpolation (R9), and a GPU donor search if the host search is too slow.

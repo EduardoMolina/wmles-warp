@@ -17,7 +17,8 @@ from wmles_wrap.io.overflow import (
     read_xintout,
     read_xrays,
 )
-from wmles_wrap.io.plot3d import read_plot3d
+from wmles_wrap.grid.overset import holes_from_iblank
+from wmles_wrap.io.plot3d import read_plot3d, read_plot3d_iblank
 from wmles_wrap.solver import load_grid
 
 AMES = Path(__file__).resolve().parents[1] / "cases" / "crm" / "ames_jigwb" / "L1"
@@ -29,14 +30,15 @@ def _record(fh, arr):
     fh.write(m + data + m)
 
 
-def _write_grid_in(path, blocks):
+def _write_grid_in(path, blocks, iblanks=None):
     """Multi-grid Plot3D, Fortran unformatted, float64 x, y, z + int32 IBLANK (as OVERFLOW's grid.in)."""
     with open(path, "wb") as fh:
         _record(fh, np.array([len(blocks)], "<i4"))
         _record(fh, np.array([b.shape[:3] for b in blocks], "<i4").ravel())
-        for b in blocks:
+        for n, b in enumerate(blocks):
             xyz = np.ascontiguousarray(b.transpose(3, 2, 1, 0)).astype("<f8").tobytes()
-            ib = np.ones(b.shape[:3], "<i4").transpose(2, 1, 0).tobytes()
+            ib = np.ones(b.shape[:3], "<i4") if iblanks is None else np.asarray(iblanks[n], "<i4")
+            ib = np.ascontiguousarray(ib.transpose(2, 1, 0)).tobytes()
             data = xyz + ib
             m = np.array([len(data)], "<i4").tobytes()
             fh.write(m + data + m)
@@ -125,10 +127,16 @@ def test_run_inp_patches(tmp_path):
 
 def test_load_grid_with_overflow_bcs(tmp_path):
     """grid.in (with IBLANK) + run.0.inp: the BC labels select boundaries; a partial-face BC
-    splits the block (G-2's ibtyp1 covers K = 1 for L >= 3 only)."""
+    splits the block (G-2's ibtyp1 covers K = 1 for L >= 3 only). The IBLANK hole nodes become
+    hole cells of the split blocks (overset.holes_from_iblank)."""
     blocks = [_box((4, 3, 5)), _box((6, 4, 5), origin=(3.0, 0.0, 0.0))]
-    _write_grid_in(tmp_path / "grid.in", blocks)
+    iblanks = [np.ones(b.shape[:3], dtype=np.int32) for b in blocks]
+    iblanks[0][0, 0, 0] = -2  # surface fringe node: not a hole
+    iblanks[1][2, 1, 3] = 0
+    _write_grid_in(tmp_path / "grid.in", blocks, iblanks)
     for a, b in zip(read_plot3d(tmp_path / "grid.in"), blocks):
+        np.testing.assert_array_equal(a, b)
+    for a, b in zip(read_plot3d_iblank(tmp_path / "grid.in"), iblanks):
         np.testing.assert_array_equal(a, b)
     (tmp_path / "run.0.inp").write_text(RUN_INP.replace("LBCS  =  1,  1,", "LBCS  =  1,  3,"))
     cfg = config_from_dict({
@@ -142,6 +150,10 @@ def test_load_grid_with_overflow_bcs(tmp_path):
     assert grid.labels[0] == {4: ("ibtyp5",)}
     labels = sorted(tuple(sorted(lab.items())) for lab in grid.labels[1:])
     assert labels == [((2, ("ibtyp1",)),), ((4, ("ibtyp5",)),)]
+    holes = holes_from_iblank(grid, read_plot3d_iblank(tmp_path / "grid.in"))
+    assert [h.shape for h in holes] == [(3, 2, 4), (5, 3, 2), (5, 3, 2)]
+    assert not holes[0].any() and not holes[1].any()  # G-2 pieces: L = 1..3 and L = 3..5
+    assert holes[2].sum() == 8 and holes[2][1:3, 0:2, 0:2].all()  # the cells around node (2, 1, 1)
     with pytest.raises(ConfigError, match="grid.overflow"):
         config_from_dict({"grid": {"file": "g.cgns", "format": "cgns", "overflow": "run.0.inp"},
                           "flow": {"mach": 0.2, "reynolds": 1e4, "temperature": 300.0}})

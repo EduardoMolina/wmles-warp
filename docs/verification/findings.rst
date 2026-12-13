@@ -250,3 +250,37 @@ A linear solution does not predict the peak at a moving shock
 :Change: None in the solver. The comparison reports the regions separately (:commit:`780797f`).
 :Evidence: The steady shock profile, moved by that distance, has a first harmonic of 6 (upper side) and 13 (lower side) per radian; measured are 12 to 13, linear 45 and 68.
    This is an estimate. A forced-motion URANS at 1.01° is still open.
+
+Overset grids
+-------------
+
+Near-wall receivers took donors deep in the boundary layer
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:Symptom: On the 67 Ames CRM near-body grids, about half of the receivers in the first 15 cell layers had no donor (58 500 interior orphans).
+   Where donors were found, the donor point could lie 150 first-cell heights from the donor's wall.
+:Cause: Two grids that share a wall discretize it with different facets, about :math:`h^2\kappa/8` apart (0.03 in on the fuselage against a
+   first cell of 5e-4 in). The ghost nodes beyond an overset face are point mirrors, so on a curved wall the ghost "wall" also rises by
+   about :math:`(2h)^2\kappa/2` at the second ghost layer.
+:Change: Near-wall projection in the donor search (``wall_gap``, ``wall_blend``, ``wall_angle``): a point keeps its distance from the
+   wall, measured to its own wall extended over the ghost nodes and placed along the donor wall's normal (:doc:`/theory/overset`).
+:Evidence: Two overlapping O-grid sectors keep the wall distance within 1 % (``test_near_wall_projection``). On the CRM, interior
+   orphans fall from 58 500 to 3 900, of which 1 490 are in the outermost layer and wait for the off-body grids.
+
+Newton diverged in thin cells on a curved wall
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:Symptom: Projected points 5e-5 above the donor wall were not found, although they lay inside the donor grid.
+:Cause: Near a convex facet corner, a dual cell 1e-4 thick is bent by 4e-3 over its width. The point lies about 15 layers up, and Newton
+   does not converge in the starting cell, which ended the search.
+:Change: The stencil walk also steps on an unconverged Newton, in the direction of the clipped local coordinates, by up to 3 cells.
+:Evidence: No orphans remain in the sector test.
+
+Stretching a 2D wall for the winding number broke float32
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:Symptom: Points up to 0.05 outside a cylinder were classified as inside.
+:Cause: An extruded wall is open at its span ends, so the test stretches it along the span. With a stretch of 1e4 the in-plane detail is
+   1e-5 of the vector lengths, and Warp's float32 solid angles cancel.
+:Change: A stretch to 100 times the in-plane size. The ends then change the winding number by less than 1e-4.
+:Evidence: ``test_inside_surface_mirror_and_extrusion``.

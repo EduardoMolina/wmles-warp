@@ -1,3 +1,5 @@
+"""Plot3D reader and writer: format variants, the channel grids, extrusion in z."""
+
 from pathlib import Path
 
 import numpy as np

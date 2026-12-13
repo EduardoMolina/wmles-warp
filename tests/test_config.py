@@ -1,3 +1,5 @@
+"""Case file reader: defaults, derived quantities, unknown keys, types and inconsistent settings."""
+
 from pathlib import Path
 
 import pytest

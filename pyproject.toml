@@ -11,6 +11,7 @@ dependencies = ["warp-lang", "numpy", "pyvista", "pyyaml"]
 
 [project.optional-dependencies]
 cgns = ["h5py"]
+docs = ["sphinx", "pydata-sphinx-theme", "sphinxcontrib-bibtex", "markdown-it-py"]
 
 [project.scripts]
 wmles = "wmles_wrap.cli:main"

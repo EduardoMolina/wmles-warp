@@ -109,45 +109,50 @@ def _cmd_flutter(args) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line parser (also read by the documentation, docs/_ext/live.py)."""
     parser = argparse.ArgumentParser(prog="wmles_wrap", description=__doc__)
-    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print debug messages")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("info", help="set up the case and print grid/partition/metrics summary")
-    p.add_argument("case")
+    p.add_argument("case", help="YAML case file")
     p.add_argument("--write", action="store_true", help="also write the initial field")
     p.set_defaults(func=_cmd_info)
 
     p = sub.add_parser("run", help="run a case")
-    p.add_argument("case")
+    p.add_argument("case", help="YAML case file")
     p.set_defaults(func=_cmd_run)
 
     p = sub.add_parser("extrude", help="extrude a 2D Plot3D grid in z")
-    p.add_argument("input")
-    p.add_argument("output")
-    p.add_argument("--nk", type=int, required=True)
-    p.add_argument("--length", type=float, required=True)
+    p.add_argument("input", help="2D Plot3D grid (one k plane)")
+    p.add_argument("output", help="extruded Plot3D grid")
+    p.add_argument("--nk", type=int, required=True, help="number of nodes in z")
+    p.add_argument("--length", type=float, required=True, help="extent in z, in grid units")
     p.set_defaults(func=_cmd_extrude)
 
     p = sub.add_parser("deform", help="write the grid deformed by deform.tables (R8 step 1: jig -> flight shape)")
-    p.add_argument("case")
+    p.add_argument("case", help="YAML case file")
     p.add_argument("output", help=".p3d/.xyz (Plot3D) or .cgns (copy of a CGNS/HDF5 input with new coordinates)")
     p.set_defaults(func=_cmd_deform)
 
     p = sub.add_parser("beam", help="static (LOAD set) and modal solution of a NASTRAN beam BDF")
-    p.add_argument("bdf")
+    p.add_argument("bdf", help="NASTRAN bulk data file")
     p.add_argument("--modes", type=int, default=10, help="number of modes (0: none)")
     p.add_argument("--shear", choices=["none", "bdf"], default="none",
                    help="none: Euler-Bernoulli; bdf: PBEAM shear flexibility with K1 = K2 = 1 (NASTRAN default)")
     p.set_defaults(func=_cmd_beam)
 
     p = sub.add_parser("flutter", help="p-k flutter analysis from the GAFs of a finished lfd: run (lfd.npz)")
-    p.add_argument("case")
+    p.add_argument("case", help="YAML case file")
     p.add_argument("--gafs", help="lfd.npz (default: in the output directory of the case)")
     p.set_defaults(func=_cmd_flutter)
 
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(message)s")
     return args.func(args)
 

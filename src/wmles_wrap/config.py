@@ -26,13 +26,13 @@ class ConfigError(ValueError):
 
 @dataclass
 class ExtrudeCfg:
-    nk: int
-    length: float
+    nk: int  # number of nodes in z (cells + 1)
+    length: float  # span in z, grid-file units
 
 
 @dataclass
 class GridCfg:
-    file: str
+    file: str  # grid file, relative to the case file
     format: str = "plot3d"  # plot3d (binary or formatted) | cgns (structured; HDF5 or ADF)
     # NASA neutral map file with BC patches and 1-to-1 interfaces (plot3d only). With patch
     # information (nmf or cgns), blocks are split so that every patch covers whole faces, and
@@ -45,10 +45,10 @@ class GridCfg:
 
 @dataclass
 class FlowCfg:
-    mach: float
-    reynolds: float
+    mach: float  # free-stream (or bulk) Mach number
+    reynolds: float  # Reynolds number based on ref_length
     temperature: float  # reference temperature [K]
-    ref_length: float = 1.0
+    ref_length: float = 1.0  # grid-file units per nondimensional length
     alpha: float = 0.0  # angle of attack [deg] (x-y plane)
     beta: float = 0.0  # sideslip [deg]
     # reference area (nondimensional, units of ref_length^2) for force coefficients in forces.dat;
@@ -60,35 +60,35 @@ class FlowCfg:
     # moment reference point and length (nondimensional, units of ref_length); moments in the grid
     # axes, C_M = M / (q_inf ref_area moment_length)
     moment_center: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
-    moment_length: float = 1.0
+    moment_length: float = 1.0  # reference length of C_M
 
 
 @dataclass
 class GasCfg:
-    gamma: float = 1.4
-    prandtl: float = 0.72
-    prandtl_t: float = 0.9
+    gamma: float = 1.4  # ratio of specific heats
+    prandtl: float = 0.72  # laminar Prandtl number
+    prandtl_t: float = 0.9  # turbulent (and SGS) Prandtl number
     viscosity: str = "sutherland"  # sutherland | power | constant
     sutherland_s: float = 110.4  # [K]
-    power_exponent: float = 0.76
+    power_exponent: float = 0.76  # exponent of the power law mu ~ T^n
 
 
 @dataclass
 class NumericsCfg:
-    precision: str = "float64"
+    precision: str = "float64"  # precision of the state and the residual: float32 for LES on GPUs, float64 for RANS
     flux: str = "keep_pe"  # keep_pe (LES: + sensor-weighted dissipation) | roe_muscl (steady RANS)
     muscl_eps: float = 1.0e-3  # roe_muscl: van Albada regularization, relative to free-stream scales
     # roe_muscl limiter: van_albada (smooth, kappa = 0) or none (unlimited kappa-scheme, as the TMR
     # verification codes run subsonic cases: CFL3D kappa = 1/3); the limited scheme clips smooth peaks
     # (NACA 0012 leading edge: +59 % pressure drag on family II.6)
     limiter: str = "van_albada"
-    muscl_kappa: float = 1.0 / 3.0
+    muscl_kappa: float = 1.0 / 3.0  # kappa of the unlimited scheme (limiter: none)
     entropy_fix_linear: float = 0.0  # roe_muscl: Harten fix on the entropy/shear waves (fraction of a)
     sensor: str = "ducros_pressure"  # ducros_pressure | ducros | none
-    dissipation: str = "roe"
-    cfl: float = 0.8
-    rk: str = "ssprk3"
-    ghost_layers: int = 2
+    dissipation: str = "roe"  # dissipation of keep_pe at shocks, weighted by the sensor
+    cfl: float = 0.8  # CFL number of the explicit time step (les, without run.dt)
+    rk: str = "ssprk3"  # explicit time integration (les)
+    ghost_layers: int = 2  # ghost cell layers on every block face (>= 2)
     viscous: bool = True  # False -> Euler equations
     sensor_threshold: float = 0.0  # dissipation only where Ducros theta exceeds this
     sensor_eps: float = 1e-12  # regularization of the Ducros sensor denominator
@@ -111,8 +111,8 @@ SGS_DEFAULT_C = {"vreman": 0.07, "wale": 0.5, "smagorinsky": 0.17}
 
 @dataclass
 class ExchangeCfg:
-    cell_index: int | None = 3
-    distance: float | None = None
+    cell_index: int | None = 3  # exchange point: centroid of this cell, 1 = the cell at the wall
+    distance: float | None = None  # first cell centroid at least this high; overrides cell_index
 
 
 @dataclass
@@ -124,13 +124,13 @@ class WallModelCfg:
     iterations: int = 30  # fixed-point iterations, cold start (equilibrium model)
     iterations_warm: int = 4  # fixed-point iterations when warm-started from the previous tau_w
     update: str = "step"  # step: evaluate once per time step (first RK stage) | stage: every RK stage
-    kappa: float = 0.41
-    a_plus: float = 17.0
+    kappa: float = 0.41  # von Karman constant of the mixing length (equilibrium model)
+    a_plus: float = 17.0  # van Driest damping constant (equilibrium model)
 
 
 @dataclass
 class BoundaryCfg:
-    type: str
+    type: str  # kind of condition; dirichlet is for verification only
     faces: list[str] = field(default_factory=list)  # face names; empty -> any face
     # patch labels from the grid file (NMF patch names; CGNS BC names, BC types and families);
     # empty -> any patch. At least one of faces/patches must be given.
@@ -138,38 +138,39 @@ class BoundaryCfg:
     block: int | list[int] | None = None  # None -> all blocks (indices after patch splitting)
     thermal: str = "adiabatic"  # adiabatic | isothermal
     T_wall: float | None = None  # nondimensional (T/T_ref)
+    # wall: u_wall | outflow: p_ratio | inflow_total: p_total, T_total, direction
     params: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class PeriodicCfg:
-    translation: list[float]
+    translation: list[float]  # vector between the two periodic faces, nondimensional
     faces: list[str] | None = None  # informative; matching is geometric
 
 
 @dataclass
 class ForcingCfg:
     type: str = "none"  # none | body_force | constant_mass_flux
-    direction: list[float] = field(default_factory=lambda: [1.0, 0.0, 0.0])
+    direction: list[float] = field(default_factory=lambda: [1.0, 0.0, 0.0])  # constant_mass_flux: flow direction
     value: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])  # body_force (per unit mass)
     target: float = 1.0  # constant_mass_flux: bulk momentum per unit volume along direction
 
 
 @dataclass
 class RunCfg:
-    steps: int = 0
-    t_end: float | None = None
+    steps: int = 0  # last step, counted from the start of the case (0: no limit, use t_end)
+    t_end: float | None = None  # final time, nondimensional
     dt: float | None = None  # fixed time step; None -> CFL-based
-    log_every: int = 100
-    stats_every: int = 1
-    output_every: int = 0
-    stats_start: int = 0
+    log_every: int = 100  # steps or iterations between log lines and rows of forces.dat
+    stats_every: int = 1  # steps between statistics samples
+    output_every: int = 0  # steps between field outputs (0: first and last only)
+    stats_start: int = 0  # first step of the statistics (0: no statistics)
     # start statistics at this (nondimensional) time instead of a step; takes precedence over
     # stats_start. Samples are taken on steps that are multiples of stats_every.
     stats_start_time: float | None = None
-    restart_every: int = 0
+    restart_every: int = 0  # steps between restart files (0: only restart_final.npz)
     restart_keep: int = 0  # keep only the N most recent periodic restart_*.npz files (0: keep all)
-    restart_file: str | None = None
+    restart_file: str | None = None  # continue from this file, relative to the case file
 
 
 @dataclass
@@ -177,16 +178,16 @@ class InitCfg:
     type: str = "freestream"  # freestream | channel
     # channel: turbulent mean profile u = (8/7) U_b (1 - |eta|)^(1/7) along forcing.direction,
     # eta = (y - center) / half_height, plus divergence-free-ish perturbations
-    center: float = 0.0
-    half_height: float = 1.0
-    amplitude: float = 0.1
-    seed: int = 0
+    center: float = 0.0  # channel: y of the centre plane
+    half_height: float = 1.0  # channel half-height
+    amplitude: float = 0.1  # channel: amplitude of the perturbations, relative to the bulk velocity
+    seed: int = 0  # channel: changes the perturbation pattern
 
 
 @dataclass
 class ParallelCfg:
-    devices: str | list[str] = "auto"
-    partitions: int | str = "auto"
+    devices: str | list[str] = "auto"  # auto (all GPUs, else the CPU) or a list such as ["cuda:0", "cuda:1"]
+    partitions: int | str = "auto"  # number of sub-blocks at least; auto: one per device
     # never bisect a parent block along its line axis (wall-normal, else highest aspect ratio), so
     # implicit line solves see whole lines (RANS); off for LES
     keep_lines: bool = False
@@ -214,10 +215,10 @@ class MultigridCfg:
     # coarsest level should be deep), V or W cycle, cycles per outer iteration (linear_solver:
     # multigrid; the preconditioner applies one)
     pre_sweeps: int = 2
-    post_sweeps: int = 2
-    coarse_sweeps: int = 20
-    cycle: str = "V"
-    cycles: int = 1
+    post_sweeps: int = 2  # line sweeps after the coarse-grid correction
+    coarse_sweeps: int = 20  # line sweeps on the coarsest level
+    cycle: str = "V"  # V visits each coarse level once, W twice
+    cycles: int = 1  # cycles per outer iteration (linear_solver: multigrid)
 
 
 @dataclass
@@ -227,9 +228,9 @@ class ForceCriterionCfg:
     by the window's mean |field| with ``relative``)."""
 
     field: str = "CL"  # a force-monitor column (Solver.FORCE_COLUMNS: Fx .. CMz)
-    tolerance: float = 1.0e-5
+    tolerance: float = 1.0e-5  # largest accepted half-range
     window: int = 200  # iterations
-    relative: bool = False
+    relative: bool = False  # divide the half-range by the mean |field| of the window
 
 
 @dataclass
@@ -253,9 +254,9 @@ class DualTimeCfg:
     # keep the iteration error within a few percent of the BDF2 error (verification/vortex.py; steps
     # that stop after 2 subiterations, as at small dt even with a 1e-3 drop, reach half of it)
     tolerance: float = 1.0e-3
-    absolute_tolerance: float = 1.0e-8
-    min_subiterations: int = 3
-    max_subiterations: int = 20
+    absolute_tolerance: float = 1.0e-8  # residual below which a step counts as converged at once
+    min_subiterations: int = 3  # subiterations taken even if the tolerance is met earlier
+    max_subiterations: int = 20  # subiteration limit of a step
     # pseudo-time CFL of the first subiteration of every step, in place of rans.cfl_start (the ramp
     # restarts every step; capped by rans.cfl_max). The physical step is itself a local CFL of ~1e5 in
     # the cells of a resolved boundary layer, so a smaller pseudo-time CFL dominates the diagonal and
@@ -281,16 +282,16 @@ class RansCfg:
     # matters on fine grids whose outer cells are thin across the lines (TMR 2DB 353x161: 1457
     # iterations with 32, 397 with 128); the tolerance test still stops early where it can.
     sweeps: int = 128
-    min_sweeps: int = 4
-    sweep_tolerance: float = 0.02
+    min_sweeps: int = 4  # smallest number of sweeps
+    sweep_tolerance: float = 0.02  # relative change of the correction that stops the sweeps
     solve_precision: str = "float32"  # precision of the linear relaxation (Jacobian blocks, dQ)
     # CUDA streams over which the line kernels of the sub-blocks on one GPU run concurrently (a
     # sub-block has too few lines to fill a GPU); 1: one after the other. Results do not depend on it
     line_streams: int = 8
-    cfl_start: float = 5.0
-    cfl_max: float = 1.0e4
+    cfl_start: float = 5.0  # CFL number of the first iterations
+    cfl_max: float = 1.0e4  # largest CFL number
     ser_exponent: float = 1.0  # CFL = cfl_start * (res0 / res)^ser_exponent, capped by cfl_max
-    max_iterations: int = 2000
+    max_iterations: int = 2000  # iteration limit of a steady run
     tolerance: float = 1.0e-12  # stop when the residual norm drops by this factor
     relax_limit: float = 0.5  # largest relative density/pressure change per cell and iteration
     # dissipation in the implicit operator and its scale (1 = as in a fully upwind residual); roe
@@ -302,7 +303,7 @@ class RansCfg:
     # roe Jacobian only (the residual is not affected): Harten floors |lambda| >= fix * a of the
     # acoustic waves and of the entropy/shear waves
     jacobian_entropy_fix: float = 0.2
-    jacobian_entropy_fix_linear: float = 0.05
+    jacobian_entropy_fix_linear: float = 0.05  # floor of the entropy and shear waves
     # linear solver per outer iteration: relax = line relaxation only (defect correction) | fgmres =
     # FGMRES (numerics/krylov.py) | multigrid = rans.multigrid.cycles cycles of the geometric linear
     # multigrid (numerics/multigrid.py) in place of the line relaxation
@@ -327,9 +328,9 @@ class RansCfg:
 class IdwCfg:
     """Inverse-distance weights A_i [(L/r)^a + (alpha L/r)^b] (Luke, Collins & Blades 2012)."""
 
-    a: float = 3.0
-    b: float = 5.0
-    alpha: float = 0.2
+    a: float = 3.0  # exponent a
+    b: float = 5.0  # exponent b
+    alpha: float = 0.2  # weight of the second term
     farfield_stride: int = 2  # far-field source nodes: every n-th node along each face direction
 
 
@@ -338,16 +339,16 @@ class DeformAxisCfg:
     """Beam axis: the grids of the CBEAM elements of a NASTRAN BDF (structure coordinates, which
     are ``scale`` x the grid-file coordinates), or a polyline of points in grid-file units."""
 
-    bdf: str | None = None
+    bdf: str | None = None  # NASTRAN file whose CBEAM grids define the axis (required by aeroelastic and beam modes)
     scale: float = 1.0  # structure length / grid-file length (e.g. 0.027 for the 2.7 % CRM model)
-    points: list[list[float]] | None = None
+    points: list[list[float]] | None = None  # polyline [[x, y, z], ...] instead of a bdf, grid-file units
 
 
 @dataclass
 class DeformTablesCfg:
     """R8 step 1: prescribed deflection about the axis at eta = s / semispan."""
 
-    eta: list[float]
+    eta: list[float]  # span stations s / semispan, increasing
     w: list[float]  # bending along deform.up_axis [grid-file units]
     theta: list[float]  # streamwise twist [deg], nose-up positive
     v: list[float] | None = None  # in-plane deflection along span x up [grid-file units]
@@ -359,13 +360,13 @@ class DeformCfg:
     volume follows by IDW (grid/deform.py)."""
 
     axis: DeformAxisCfg = field(default_factory=DeformAxisCfg)
-    span_axis: str = "y"
-    up_axis: str = "z"
+    span_axis: str = "y"  # grid axis along the span
+    up_axis: str = "z"  # grid axis of bending (lift direction)
     # span coordinate [grid-file units] of the wing-fuselage junction: the wall displacement ramps
     # (C1) from zero there to its full value over ramp x semispan, and loads are taken outboard of
     # it. Default: the first axis node.
     junction: float | None = None
-    ramp: float = 0.05
+    ramp: float = 0.05  # width of the displacement ramp at the junction, fraction of the semispan
     semispan: float | None = None  # [grid-file units]; default: the last axis node
     blocks: list[int] | None = None  # walls of these blocks move (default: all walls)
     tables: DeformTablesCfg | None = None  # prescribed deflection, applied at setup
@@ -379,10 +380,10 @@ class AeroelasticCfg:
     q_inf: float  # test dynamic pressure in structure units (force / length^2)
     shear: str = "none"  # none: Euler-Bernoulli | bdf: PBEAM shear flexibility (K1 = K2 = 1)
     cl_target: float | None = None  # adjust the angle of attack (flow.beta with lift_axis z, else alpha)
-    cl_tolerance: float = 1.0e-3
+    cl_tolerance: float = 1.0e-3  # accepted |C_L - cl_target|
     cl_slope: float = 0.1  # initial dC_L / d(angle) [1/deg] of the secant update
     max_angle_step: float = 1.0  # [deg] per coupling cycle
-    coupling_iterations: int = 30
+    coupling_iterations: int = 30  # limit of coupling cycles
     inner_iterations: int = 200  # RANS iterations per coupling cycle
     initial_iterations: int | None = None  # RANS iterations of the first (rigid) cycle; default inner_iterations
     relaxation: str = "aitken"  # aitken | fixed
@@ -401,13 +402,13 @@ class ModeCfg:
     # pitch: rotation axis (default: nose up for x downstream) and a point on it, nondimensional
     # (default flow.moment_center)
     axis: list[float] | None = None
-    center: list[float] | None = None
+    center: list[float] | None = None  # pitch: point on the rotation axis
     count: int = 1  # beam
     blocks: list[int] | None = None  # plunge, pitch: walls of these blocks move (default: all walls)
     # plunge, pitch, for the flutter analysis: natural frequency [rad/s] and generalized mass
     # [structure units: mass for plunge, mass length^2 for pitch]
     frequency: float | None = None
-    mass: float | None = None
+    mass: float | None = None  # generalized mass, structure units
 
     @property
     def label(self) -> str:
@@ -441,7 +442,7 @@ class LfdCfg:
     # preconditioner: the first-order operator plus V / dtau (at this CFL) plus |s| V, relaxed by a fixed
     # number of line sweeps, or one multigrid cycle for the mean flow (rans.multigrid.levels >= 1)
     cfl: float = 1000.0
-    sweeps: int = 8
+    sweeps: int = 8  # line sweeps per preconditioner application
     preconditioner: str = "lines"  # lines | multigrid
     difference: str = "forward"  # Jacobian-free products: forward | central (twice the cost)
     grid_epsilon: float = 1.0e-4  # largest node displacement of the grid derivatives (central differences)
@@ -455,7 +456,7 @@ class FlutterCfg:
 
     velocity: float  # free-stream speed [structure length / s], fixed over the sweep
     q_max: float  # dynamic pressure sweep from 0 to q_max
-    points: int = 100
+    points: int = 100  # dynamic pressures of the sweep (refined where modes change fast)
     damping: float | list[float] = 0.0  # modal damping ratio (one value, or one per mode)
     # structure length of one nondimensional length (default: deform.axis.scale / grid scale)
     length: float | None = None
@@ -470,11 +471,11 @@ SURFACE_FIELDS = ("yplus", "cf", "cp", "ch", "p", "T", "q")
 
 @dataclass
 class OutputCfg:
-    dir: str = "out"
+    dir: str = "out"  # output folder, relative to the case file
     # volume cell fields; None -> rho u v w p T mach, plus mut (eddy viscosity) with a RANS
     # turbulence model (see volume_fields)
     fields: list[str] | None = None
-    format: str = "vtm"
+    format: str = "vtm"  # only vtm is written
     # fields on the wall faces (wall and wall_modeled), written as surface_*.vtm with every volume
     # output; [] -> none. yplus (first cell centroid, wall units), cf (vector tau_w / q_inf), cp,
     # ch (Stanton number q_w / (rho U c_p (T0_inf - T_w)), isothermal walls only), p, T (wall), q

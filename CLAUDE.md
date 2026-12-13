@@ -51,6 +51,8 @@ conda run -n pyvista env PYTHONPATH=src python verification/airfoil_surface.py c
     --case cases/a_airfoil/case.yaml --forces cases/a_airfoil/out/forces.dat --ref "surface data.dat" --plot
 ```
 
+Manuals (Sphinx, `docs/`): `/opt/miniconda3/envs/pyvista/bin/python docs/serve.py` previews them with live rebuild, `--build` is a strict one-off build, `--tests` records a test run for the catalogue. The reference pages are generated from the code (directives in [docs/_ext/live.py](docs/_ext/live.py)): config keys from the comments in `config.py`, the CLI from `build_parser()`, the test and script catalogues from docstrings, results and roadmaps from the Markdown files. So a new config key needs a comment, and a new CLI argument a help text; `tests/test_docs.py` checks this, the YAML examples and the source links. Theory and user pages are hand-written: update them with the code, and add an entry to [docs/verification/findings.rst](docs/verification/findings.rst) when a test or comparison changes the design.
+
 The dev machine is macOS with a **CPU-only Warp build**; production is 8× L40S (weak FP64, PCIe, no NVLink). Develop and verify on CPU in float64; production uses `numerics.precision: float32`. Use `parallel.partitions: N` on CPU to exercise the decomposition and halo code.
 
 ## Architecture (things that span files)

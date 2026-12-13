@@ -3,7 +3,8 @@ Overset grids
 
 Overset (chimera) grids overlap instead of meeting at interfaces. Each grid is solved on its own, and the cells
 near the edge of its useful region take values interpolated from another grid. The connectivity is built on the
-host from the parent blocks and their padded nodes (stage O1 of R10). Source: :src:`grid/overset.py`.
+host from the parent blocks and their padded nodes (stage O1 of R10). Source: :src:`grid/overset.py`; the
+interpolation and the masks in the solver (O2) are in :src:`parallel/overset.py`.
 
 Cell types
 ----------
@@ -132,3 +133,36 @@ receiver also needs a donor smaller than itself. The fixed point is found by ite
 
 The set of optional receivers only shrinks, so the iteration ends. Mandatory receivers left without a donor are
 *orphans*. They take the nearest field cell of another grid, with a warning.
+
+Solver integration
+------------------
+
+The interpolation is a stage of the ghost filling (:src:`numerics/integrator.py`):
+
+1. halo stage 0, the boundary conditions, halo stages 1 and 2, as without overset grids;
+2. the receivers take :math:`\phi_r = \sum_c w_c\,\phi_c` of the primitive variables (and of
+   :math:`\tilde\nu` with SA);
+3. the boundary conditions and halo stages 1 and 2 run again, so the BC ghosts mirrored from interior receivers,
+   the edge ghosts beyond an overset and a physical face, and their halo copies take the interpolated values;
+4. the conservative state of the interior receivers follows their interpolated primitives.
+
+The donor lists are mapped to the sub-blocks as the halo maps are. A receiver is listed in every sub-block whose
+padded range holds it, so no exchange follows the interpolation. Its stencil is read from a sub-block whose padded
+range holds all 8 cells, preferably one whose interior holds the base cell. All significant stencil cells are field
+cells or exact copies of them at that point, and the 8 products are summed in a fixed order, so the result does not
+depend on the partitioning. Across devices the donor side interpolates into a buffer, which is copied and scattered
+on the receiver side, as the halo exchange does.
+
+Receivers and holes are never updated:
+
+* the residual is zeroed there, so the explicit update leaves them unchanged and the residual norms count field
+  cells only;
+* in the line operator, the off-diagonal blocks of their rows, and those that couple a field cell to them along a
+  line, are zeroed. With a zero right-hand side the line solve gives them a zero correction, and the lines of the
+  field cells end there. The corrections are also zeroed after each sweep, which removes the off-line terms;
+* in FGMRES the receiver and hole entries of every Krylov vector are zeroed after the matrix-vector product. The
+  Jacobian-free product differences the full residual, so it includes the dependence of the receivers on their
+  donors.
+
+SA's :math:`\tilde\nu` follows the same steps. The eddy viscosity is computed from the interpolated
+:math:`\tilde\nu` and the primitive variables.

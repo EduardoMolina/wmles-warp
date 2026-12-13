@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
-from .config import FACE_NAMES, FORCE_COLUMNS, CaseConfig, volume_fields
+from .config import FACE_NAMES, FORCE_COLUMNS, CaseConfig, OversetCfg, has_overset, volume_fields
 from .grid.block import SubBlock
 from .grid.coarsen import alignment, coarsen_grid, coarsen_subs, coarsening_plan
 from .grid.connectivity import (
@@ -83,6 +83,18 @@ def check_imported_interfaces(grid: SplitGrid, interfaces) -> None:
     if missing:
         raise ValueError("1-to-1 interfaces in the grid file without a geometric match: "
                          + ", ".join(f"block {b} {FACE_NAMES[f]}" for b, f in missing))
+
+
+def overset_options(cfg: CaseConfig):
+    """OversetOptions of the case: lengths from grid-file units to the solver's."""
+    from .grid.overset import OversetOptions
+
+    o, sc = cfg.overset or OversetCfg(), cfg.grid_scale
+    return OversetOptions(
+        fringe=o.fringe, size_ratio=o.size_ratio, hole_offset=o.hole_offset * sc,
+        mirror=tuple(("xyz".index(m.axis), m.value * sc) for m in o.mirror),
+        wall_gap=o.wall_gap * sc, wall_blend=None if o.wall_blend is None else o.wall_blend * sc,
+        wall_angle=o.wall_angle)
 
 
 def _handedness(x: np.ndarray) -> float:
@@ -159,6 +171,11 @@ class Solver:
             s.id: compute_metrics(s.xp, self.prec, s.device) for s in self.subs
         }
         self.halo = HaloExchanger(self.subs, build_halo_maps(self.subs, self.interfaces, self.ng))
+        # overset grids (R10): interpolation between grids, masks of receivers and holes
+        self.overset = None
+        self.overset_connectivity = None
+        if has_overset(cfg) and self.level == 0:
+            self.overset = self._build_overset(parents)
         self._wall_distance: WallDistance | None = None
         self._surface_writer: SnapshotWriter | None = None
         self.U = {s.id: self._alloc_state(s) for s in self.subs}
@@ -701,6 +718,37 @@ class Solver:
         p = Path(self.cfg.output.dir)
         return p if p.is_absolute() else self.cfg.case_dir / p
 
+    def _build_overset(self, parents: list[SubBlock]):
+        """Overset connectivity of the parent blocks (grid/overset.py) and its exchanger."""
+        from .grid.overset import Component, build_overset, holes_from_iblank
+        from .io.plot3d import read_plot3d_iblank
+        from .parallel.overset import OversetExchanger
+
+        cfg = self.cfg
+        o = cfg.overset or OversetCfg()
+        assign_boundary_conditions(parents, self.interfaces, cfg.boundaries, self.grid.labels)
+        ovs = {(p.id, f) for p in parents for f, bc in p.face_bc.items() if bc.type == "overset"}
+        walls = {(p.id, f) for p in parents for f, bc in p.face_bc.items() if bc.type in WALL_BC_TYPES}
+        comps = []
+        for c in o.components:
+            blocks = set(c.blocks)
+            if not blocks <= set(range(len(parents))):
+                raise ValueError(f"overset component {c.name}: blocks {sorted(blocks)} not in 0..{len(parents) - 1}")
+            comps.append(Component(c.name, sorted(blocks), sorted(w for w in walls if w[0] in blocks)))
+        holes = None
+        if o.import_holes:
+            ib = read_plot3d_iblank(cfg.grid_path)
+            if cfg.grid.extrude is not None or any(i is None for i in ib):
+                raise ValueError("overset.import_holes needs a 3D grid file with IBLANK (not extruded)")
+            holes = holes_from_iblank(self.grid, ib)
+        t0 = _time.perf_counter()
+        conn = build_overset(parents, self.interfaces, ovs, self.ng, overset_options(cfg), comps, holes, walls)
+        st = conn.stats
+        log.info("overset: %d field, %d receivers (+%d ghosts), %d holes, %d orphans (%.1f s)", st["field"],
+                 st["receivers"], st["receiver_ghosts"], st["holes"], st["orphans"], _time.perf_counter() - t0)
+        self.overset_connectivity = conn
+        return OversetExchanger(self.subs, conn, self.ng)
+
     def wall_distance(self) -> WallDistance:
         """Distance from every padded cell centroid to the nearest wall (BVH selection, float64
         distance; see grid/wall_distance.py). Computed on first use."""
@@ -723,8 +771,9 @@ class Solver:
                                                                 np.zeros(3)))
 
     def write_output(self, writer: SnapshotWriter | None = None) -> Path:
-        """Volume fields (volume_fields(cfg)) as flow_*.vtm and, with output.surface_fields and
-        walls, the surface fields as surface_*.vtm (one .pvd each)."""
+        """Volume fields (volume_fields(cfg), plus the cell volume and, with overset grids, iblank)
+        as flow_*.vtm and, with output.surface_fields and walls, the surface fields as
+        surface_*.vtm (one .pvd each)."""
         writer = writer or SnapshotWriter(self.out_dir)
         blocks = []
         fields = volume_fields(self.cfg)
@@ -732,6 +781,8 @@ class Solver:
             prim = self.gas.primitives(self.interior(self.U[s.id].numpy()).astype(np.float64))
             data = {k: prim[k] for k in fields if k in prim}
             data["volume"] = self.interior(self.metrics[s.id].vol.numpy()).astype(np.float64)
+            if self.overset is not None:  # 1 field, 0 hole, -1 receiver
+                data["iblank"] = self.interior(self.overset.iblank_host[s.id]).astype(np.float64)
             if "wall_distance" in fields:
                 data["wall_distance"] = self.interior(self.wall_distance().d[s.id].numpy()).astype(np.float64)
             if "nut" in fields and self.turbulence is not None:

@@ -13,7 +13,8 @@ Fields
    * - File
      - Contents
    * - ``flow_*.vtm``, ``flow.pvd``
-     - Volume cell fields :cfg:`output.fields`, every :cfg:`run.output_every` steps
+     - Volume cell fields :cfg:`output.fields`, every :cfg:`run.output_every` steps, plus the cell ``volume`` and, with
+       :doc:`overset grids <overset>`, ``iblank``
    * - ``surface_*.vtm``, ``surface.pvd``
      - Wall fields :cfg:`output.surface_fields`: ``yplus``, ``cf`` (vector), ``cp``, ``ch`` (isothermal walls), ``p``, ``T``, ``q``
    * - ``stats_*.vtm``

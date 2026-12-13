@@ -285,6 +285,14 @@ def make_kernels(prec: Precision):
         W[a + ng, b + ng, c + ng] = cons_to_prim(U[a + ng, b + ng, c + ng], p)
 
     @wp.kernel(module="unique")
+    def k_receivers_cons(W: wp.array3d(dtype=vec5), ib: wp.array3d(dtype=wp.int32), ng: int, p: Params,
+                         U: wp.array3d(dtype=vec5)):
+        """Overset: the conservative state of the interior receivers from their interpolated primitives."""
+        a, b, c = wp.tid()
+        if ib[a + ng, b + ng, c + ng] == -1:
+            U[a + ng, b + ng, c + ng] = prim_to_cons(W[a + ng, b + ng, c + ng], p)
+
+    @wp.kernel(module="unique")
     def k_set_cons(W: wp.array3d(dtype=vec5), p: Params, U: wp.array3d(dtype=vec5)):
         a, b, c = wp.tid()
         U[a, b, c] = prim_to_cons(W[a, b, c], p)
@@ -1041,6 +1049,7 @@ def make_kernels(prec: Precision):
         "mat33": mat33,
         "prim": k_prim,
         "set_cons": k_set_cons,
+        "receivers_cons": k_receivers_cons,
         "bc": k_bc,
         "gradients": k_gradients,
         "sgs": k_sgs,

@@ -2,7 +2,15 @@
 
 Per stage:
     U -> W (interior) -> halo stage 0 -> boundary conditions -> halo stages 1, 2
+      [overset: interpolation -> boundary conditions -> halo stages 1, 2]
       -> gradients + Ducros sensor -> face fluxes (i, j, k) -> residual -> RK update
+
+With overset grids (parallel/overset.py) the receivers are interpolated after the halo
+exchange. The BCs and halo stages 1, 2 then run again: BC ghosts next to receivers (edges beyond
+an overset and a physical face, ghosts mirrored from interior receivers) and the edge copies of
+those ghosts take the interpolated values. The residual is zeroed at receivers and holes, so
+they are never updated, and the conservative state of the interior receivers follows their
+interpolated primitives.
 """
 
 from __future__ import annotations
@@ -53,7 +61,12 @@ SSPRK3 = ((0.0, 1.0, 0.0), (0.75, 0.25, 1.0), (1.0 / 3.0, 2.0 / 3.0, 0.5))
 NO_DISSIPATION_BCS = ("wall", "wall_modeled", "slip")
 
 
+BC_OVERSET = -1  # no BC kernel: ghosts interpolated from other grids (as interface ghosts, code -1)
+
+
 def bc_code(bc, wall_model: str = "none") -> int:
+    if bc.type == "overset":
+        return BC_OVERSET
     if bc.type == "wall_modeled" and wall_model != "none":
         # impermeable (slip-mirror) ghosts; the viscous wall flux comes from the wall model
         return BC_SLIP
@@ -260,6 +273,8 @@ class Integrator:
         )
         d.nodiss = [[0, 0], [0, 0], [0, 0]]
         for f, bc in sb.face_bc.items():
+            if bc.type == "overset":
+                continue  # interpolated ghosts; dissipation stays on
             ax, side = face_axis(f), face_side(f)
             code = bc_code(bc, self.s.cfg.wall_model.type)
             if bc.type == "wall_modeled" and self.s.cfg.wall_model.type != "none":
@@ -317,9 +332,21 @@ class Integrator:
                       device=d.sub.device)
 
     def fill_ghosts(self, t: float) -> None:
-        K, ng = self.K, self.ng
         W = {sid: d.W for sid, d in self.data.items()}
         self.s.halo.exchange(W, stages=(0,))
+        self._apply_bcs(t)
+        self.s.halo.exchange(W, stages=(1, 2))
+        ov = self.s.overset
+        if ov is not None:
+            ov.interpolate(W)
+            self._apply_bcs(t)
+            self.s.halo.exchange(W, stages=(1, 2))
+            for sid, d in self.data.items():
+                wp.launch(self.K["receivers_cons"], dim=d.sub.nc, inputs=[d.W, ov.iblank[sid], self.ng, self.params],
+                          outputs=[self.s.U[sid]], device=d.sub.device)
+
+    def _apply_bcs(self, t: float) -> None:
+        K, ng = self.K, self.ng
         for sid, d in self.data.items():
             m = self.s.metrics[sid]
             S = (m.Si, m.Sj, m.Sk)
@@ -341,7 +368,6 @@ class Integrator:
                                 dtype=self.prec.vec5, device=d.sub.device)
                 scatter = _halo_kernels(self.prec.vec5)[1]
                 wp.launch(scatter, dim=len(dr.xc), inputs=[vals, dr.idx], outputs=[d.W], device=d.sub.device)
-        self.s.halo.exchange(W, stages=(1, 2))
 
     def rhs(self, t: float, stage: int = 0) -> None:
         K, ng = self.K, self.ng
@@ -394,6 +420,8 @@ class Integrator:
                               *((self.motion[sid].dv1, self.motion[sid].dv0) if moving
                                 else (self._dummy_motion(dev)[0],) * 2)], outputs=[d.R],
                       device=dev)
+        if self.s.overset is not None:
+            self.s.overset.mask_interior({sid: d.R for sid, d in self.data.items()})
 
     # ---- grid motion -----------------------------------------------------------------------
     def _dummy_motion(self, dev):
@@ -561,4 +589,6 @@ class Integrator:
         if self._sumsq is None:
             self._sumsq = SumSquares(self.s, 5)
         tot, n = self._sumsq({sid: d.R for sid, d in self.data.items()})
+        if self.s.overset is not None:
+            n = self.s.overset.n_field  # receivers and holes carry R = 0
         return np.sqrt(tot / max(n, 1))

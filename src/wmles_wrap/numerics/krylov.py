@@ -360,7 +360,15 @@ class FGMRES(KrylovSpace):
         self.stalled = False
 
     def matvec(self, j: int) -> None:
-        """w = A Z[j]."""
+        """w = A Z[j] (zero at overset receivers and holes)."""
+        self._matvec(j)
+        ov = self.s.overset
+        if ov is not None:
+            ov.mask_padded({sid: w["w"] for sid, w in self.ws.items()})
+            if self.coupled:
+                ov.mask_padded({sid: w["wt"] for sid, w in self.ws.items()})
+
+    def _matvec(self, j: int) -> None:
         imp, s, ng = self.imp, self.s, self.ng
         if not self.jfnk:
             P = imp.I.params

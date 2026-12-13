@@ -13,7 +13,7 @@ Plot3D (:cfg:`grid.format` ``plot3d``)
 OVERFLOW grid systems (``plot3d`` with :cfg:`grid.overflow`)
   An OVERFLOW ``grid.in`` is a multi-grid Plot3D file with IBLANK (read, IBLANK discarded). The ``$BCINP`` ranges of the
   ``run.0.inp`` named in :cfg:`grid.overflow` become boundary patches labelled ``ibtyp<n>``, for example ``ibtyp5``
-  (viscous adiabatic wall) and ``ibtyp1``. The overset connectivity itself (R10, in progress) is computed by the solver;
+  (viscous adiabatic wall) and ``ibtyp1``. The overset connectivity itself is computed by the solver (:doc:`overset`);
   ``cases/crm/ames_jigwb/README.md`` describes the files of the NASA Ames DPW-8 grid system.
 
 CGNS (``cgns``)

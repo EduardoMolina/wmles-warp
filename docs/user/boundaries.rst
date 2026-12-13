@@ -42,6 +42,9 @@ grid file, or both, and optionally by block. If several entries match, the last 
    * - ``extrapolate``
      - Supersonic outflow
      - –
+   * - ``overset``
+     - Values interpolated from another grid (:doc:`overset`)
+     - –
 
 A total-condition inflow with a back pressure at the outlet:
 

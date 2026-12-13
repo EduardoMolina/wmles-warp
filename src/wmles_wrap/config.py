@@ -474,6 +474,35 @@ SURFACE_FIELDS = ("yplus", "cf", "cp", "ch", "p", "T", "q")
 
 
 @dataclass
+class OversetComponentCfg:
+    name: str  # informative
+    blocks: list[int]  # parent blocks of the body (after patch splitting); their wall faces form its surface
+
+
+@dataclass
+class OversetMirrorCfg:
+    axis: str  # x | y | z: normal of a symmetry plane that closes the component surfaces
+    value: float = 0.0  # plane position along axis (grid-file units)
+
+
+@dataclass
+class OversetCfg:
+    """Overset (chimera) grids (grid/overset.py, parallel/overset.py): faces with the boundary type
+    overset take values interpolated from the other grids."""
+
+    # bodies for hole cutting: each cuts the blocks of the other components (and of no component)
+    components: list[OversetComponentCfg] = field(default_factory=list)
+    mirror: list[OversetMirrorCfg] = field(default_factory=list)  # symmetry planes that close the bodies
+    hole_offset: float = 0.0  # also cut cells within this distance outside a body (grid-file units; OVERFLOW XDELTA)
+    import_holes: bool = False  # hole cells from the IBLANK of a Plot3D grid (OVERFLOW grid.in: 0 = hole)
+    fringe: int = 2  # receivers: non-field cells within this L1 index distance of a field cell
+    size_ratio: float = 1.0  # overlap minimization: receiver if a donor is smaller than this times the cell (0: off)
+    wall_gap: float = 0.0  # near-wall projection between walls closer than this (grid-file units; 0: off)
+    wall_blend: float | None = None  # wall distance where the projection fades out (grid-file units; default 20 wall_gap)
+    wall_angle: float = 60.0  # largest angle (degrees) between the normals of two walls taken as one surface
+
+
+@dataclass
 class OutputCfg:
     dir: str = "out"  # output folder, relative to the case file
     # volume cell fields; None -> rho u v w p T mach, plus mut (eddy viscosity) with a RANS
@@ -485,6 +514,36 @@ class OutputCfg:
     # ch (Stanton number q_w / (rho U c_p (T0_inf - T_w)), isothermal walls only), p, T (wall), q
     # (heat flux into the wall, k dT/dn)
     surface_fields: list[str] = field(default_factory=lambda: ["yplus", "cf", "cp", "ch"])
+
+
+def has_overset(cfg: "CaseConfig") -> bool:
+    """True if a boundary has the type overset."""
+    return any(b.type == "overset" for b in cfg.boundaries)
+
+
+def _validate_overset(cfg: "CaseConfig", choice) -> None:
+    o = cfg.overset
+    if not has_overset(cfg):
+        if o is not None:
+            raise ConfigError("overset given but no boundary has type overset")
+        return
+    if cfg.rans.multigrid.levels > 0:
+        raise ConfigError("overset grids do not support rans.multigrid.levels > 0 yet")
+    for name in ("deform", "aeroelastic", "motion", "lfd"):
+        if getattr(cfg, name) is not None:
+            raise ConfigError(f"overset grids do not support {name} yet (the connectivity is static)")
+    if o is None:
+        return
+    for i, m in enumerate(o.mirror):
+        choice(m.axis, ("x", "y", "z"), f"overset.mirror[{i}].axis")
+    if o.fringe < 1 or o.fringe > cfg.numerics.ghost_layers:
+        raise ConfigError("overset.fringe must be between 1 and numerics.ghost_layers")
+    if o.size_ratio < 0 or o.hole_offset < 0 or o.wall_gap < 0 or not 0 < o.wall_angle <= 90:
+        raise ConfigError("overset: need size_ratio, hole_offset, wall_gap >= 0 and 0 < wall_angle <= 90")
+    if o.wall_blend is not None and o.wall_blend <= 0:
+        raise ConfigError("overset.wall_blend must be > 0")
+    if o.import_holes and cfg.grid.format != "plot3d":
+        raise ConfigError("overset.import_holes needs grid.format: plot3d (the IBLANK of the grid file)")
 
 
 def volume_fields(cfg: "CaseConfig") -> list[str]:
@@ -518,6 +577,7 @@ class CaseConfig:
     motion: MotionCfg | None = None
     lfd: LfdCfg | None = None
     flutter: FlutterCfg | None = None
+    overset: OversetCfg | None = None
     case_dir: Path = field(default_factory=Path.cwd)
 
     @property
@@ -667,7 +727,7 @@ def _validate(cfg: CaseConfig) -> None:
     if cfg.numerics.ghost_layers < 2:
         raise ConfigError("numerics.ghost_layers must be >= 2")
     bc_types = ("wall", "wall_modeled", "slip", "farfield", "inflow", "inflow_total", "outflow", "extrapolate",
-                "dirichlet")
+                "dirichlet", "overset")
     for i, b in enumerate(cfg.boundaries):
         choice(b.type, bc_types, f"boundaries[{i}].type")
         if not b.faces and not b.patches:
@@ -787,6 +847,7 @@ def _validate_modes(cfg: CaseConfig, choice) -> None:
             raise ConfigError(f"modes[{i}]: blocks, frequency and mass of beam modes come from deform and the beam")
         if (m.frequency is not None and m.frequency < 0) or (m.mass is not None and m.mass <= 0):
             raise ConfigError(f"modes[{i}]: need frequency >= 0 and mass > 0")
+    _validate_overset(cfg, choice)
     if cfg.motion is not None:
         a = cfg.motion
         if cfg.solver.mode != "urans":

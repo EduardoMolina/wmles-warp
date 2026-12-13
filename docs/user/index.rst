@@ -22,6 +22,7 @@ option.
    rans
    urans
    aeroelastic
+   overset
 
 .. toctree::
    :maxdepth: 2

@@ -976,6 +976,9 @@ class ImplicitSolver:
                       outputs=[L.D, L.Lo, L.Up, L.dts], device=dev)
             L.dq.zero_()
             L.dq2.zero_()
+        if s.overset is not None:  # receivers and holes: decoupled rows, zero correction
+            s.overset.mask_rows({i: L.Lo for i, L in self.lines.items()}, {i: L.Up for i, L in self.lines.items()},
+                                {i: L.la for i, L in self.lines.items()})
         self.factored = False
 
     def factor(self) -> None:
@@ -1028,6 +1031,8 @@ class ImplicitSolver:
                 if not zebra:
                     for L in self.lines.values():
                         L.dq, L.dq2 = L.dq2, L.dq
+                if s.overset is not None:
+                    s.overset.mask_padded({sid: L.dq for sid, L in self.lines.items()})
                 s.halo.exchange({sid: L.dq for sid, L in self.lines.items()}, stages=(0,))
             done = sweep + 1
             if check and sweep_converged([(L.dq, L.dq2) for L in self.lines.values()], ng, self.cfg.sweep_tolerance,

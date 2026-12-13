@@ -672,8 +672,18 @@ class SAModel:
 
     # ---- called from Integrator.rhs ---------------------------------------------------------
     def fill_ghosts(self, t: float = 0.0) -> None:
-        s, ng = self.s, self.s.ng
+        """nu tilde ghosts in the order of Integrator.fill_ghosts (with overset interpolation)."""
+        s = self.s
         s.halo.exchange(self.nut, stages=(0,))
+        self._apply_bcs(t)
+        s.halo.exchange(self.nut, stages=(1, 2))
+        if s.overset is not None:
+            s.overset.interpolate(self.nut)
+            self._apply_bcs(t)
+            s.halo.exchange(self.nut, stages=(1, 2))
+
+    def _apply_bcs(self, t: float) -> None:
+        s, ng = self.s, self.s.ng
         rs = self.mp.residual.scalar
         for sid, d in s.integrator.data.items():
             m = s.metrics[sid]
@@ -692,7 +702,6 @@ class SAModel:
                                     dtype=rs, device=d.sub.device)
                     wp.launch(scatter, dim=len(dr.xc), inputs=[vals, dr.idx], outputs=[self.nut[sid]],
                               device=d.sub.device)
-        s.halo.exchange(self.nut, stages=(1, 2))
 
     def eddy_viscosity(self, sid: int, d) -> None:
         wp.launch(self.k_mut, dim=d.W.shape, inputs=[d.W, self.nut[sid], self.s.integrator.params], outputs=[d.mut],
@@ -723,6 +732,8 @@ class SAModel:
                     self._src[sid] = (t, v * np.asarray(self.source_fn(xc, t)).reshape(d.sub.nc))
                 self.R[sid] = wp.array((self.R[sid].numpy() + self._src[sid][1]).astype(self.mp.residual.np_dtype),
                                        dtype=self.mp.residual.scalar, device=d.sub.device)
+        if s.overset is not None:
+            s.overset.mask_interior(self.R)
 
     def shift_time_levels(self) -> None:
         """Dual time, at the start of a physical step: level n - 1 := n, n := the current nut."""
@@ -747,6 +758,8 @@ class SAModel:
         if self._sumsq is None:
             self._sumsq = SumSquares(self.s, 1)
         tot, n = self._sumsq(self.R)
+        if self.s.overset is not None:
+            n = self.s.overset.n_field
         return float(np.sqrt(tot[0] / max(n, 1))) / self.nut_inf
 
     def implicit_step(self, cfl: float, rcfg, zebra: bool) -> None:
@@ -772,6 +785,8 @@ class SAModel:
                       outputs=[self.D[sid], self.L[sid], self.U[sid], self.C[sid]], device=d.sub.device)
             self.dn[sid].zero_()
             self.dn2[sid].zero_()
+        if s.overset is not None:
+            s.overset.mask_rows(self.L, self.U, {sid: L.la for sid, L in self.layout.items()})
         self.factored = False
 
     def factor(self, streams: int) -> None:
@@ -813,6 +828,8 @@ class SAModel:
                 launch_concurrent(launches, rcfg.line_streams)
                 if not zebra:
                     self.dn, self.dn2 = self.dn2, self.dn
+                if s.overset is not None:
+                    s.overset.mask_padded(self.dn)
                 s.halo.exchange(self.dn, stages=(0,))
             done = sweep + 1
             if check and sweep_converged([(self.dn[i], self.dn2[i]) for i in self.dn], ng, rcfg.sweep_tolerance,

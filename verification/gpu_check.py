@@ -297,7 +297,7 @@ def _timing_fp64(tmp: Path, device: str, n: int, reps: int) -> tuple[dict, dict,
     imp.assemble(100.0)
     turb.assemble(100.0)
     kr.solve()
-    T("Krylov preconditioner (4 sweeps + SA)", lambda: kr.precondition(0))
+    T("Krylov preconditioner (4 sweeps + SA)", lambda: kr.precondition(("V", "Vt", 0), 0))
     T("Krylov Jacobian-free product", lambda: kr.matvec(0))
     for sid, w in kr.ws.items():  # matvec leaves the state perturbed
         wp.copy(s.U[sid], w["U0"])

@@ -108,36 +108,42 @@ def detect_interfaces(
     yields two entries, one per receiving side. Faces in ``bc_faces`` ((id, face) with a BC
     patch from the grid file) are never connected directly, only through periodicity: two
     coincident BC faces are the two sides of a zero-thickness wall, not an interface."""
+    from scipy.spatial import cKDTree
+
     bc_faces = bc_faces or set()
     offsets = [np.zeros(3)]
     for t in translations or []:
         t = np.asarray(t, dtype=np.float64)
         offsets += [t, -t]
+    # candidates by face centroid (a superset of _match_faces' centroid test), so that many blocks
+    # (off-body bricks) do not cost a comparison of every face with every face
+    faces = [(B, fb) for B in subs for fb in range(6)]
+    nodes = [B.face_nodes(fb).reshape(-1, 3) for B, fb in faces]
+    tree = cKDTree(np.array([n.mean(0) for n in nodes]))
     out: list[Interface] = []
-    for A in subs:
-        for fa in range(6):
-            found = None
-            for B in subs:
-                for fb in range(6):
-                    for k, off in enumerate(offsets):
-                        if A.id == B.id and fa == fb:
-                            continue
-                        if k == 0 and A.id == B.id and face_axis(fa) == face_axis(fb):
-                            # opposite faces of one block can only touch through periodicity
-                            continue
-                        if k == 0 and ((A.id, fa) in bc_faces or (B.id, fb) in bc_faces):
-                            continue
-                        orient = _match_faces(A, fa, B, fb, off, rtol)
-                        if orient is None:
-                            continue
-                        if found is not None:
-                            raise ValueError(
-                                f"sub-block {A.id} face {fa} matches several faces "
-                                f"({found.donor}:{found.donor_face} and {B.id}:{fb})"
-                            )
-                        found = _build_interface(A, fa, B, fb, orient, off)
-            if found is not None:
-                out.append(found)
+    for ia, (A, fa) in enumerate(faces):
+        found = None
+        r = (rtol * max(np.ptp(nodes[ia], axis=0).max(), 1e-300) * 10 + 1e-12) * np.sqrt(3.0) * (1 + 1e-9)
+        cands = sorted({c for off in offsets for c in tree.query_ball_point(nodes[ia].mean(0) + off, r)})
+        for B, fb in (faces[c] for c in cands):
+            for k, off in enumerate(offsets):
+                if A.id == B.id and fa == fb:
+                    continue
+                if k == 0 and A.id == B.id and face_axis(fa) == face_axis(fb):
+                    continue  # opposite faces of one block can only touch through periodicity
+                if k == 0 and ((A.id, fa) in bc_faces or (B.id, fb) in bc_faces):
+                    continue
+                orient = _match_faces(A, fa, B, fb, off, rtol)
+                if orient is None:
+                    continue
+                if found is not None:
+                    raise ValueError(
+                        f"sub-block {A.id} face {fa} matches several faces "
+                        f"({found.donor}:{found.donor_face} and {B.id}:{fb})"
+                    )
+                found = _build_interface(A, fa, B, fb, orient, off)
+        if found is not None:
+            out.append(found)
     return out
 
 

@@ -354,6 +354,9 @@ damped. The volume displacement of the mode (IDW) takes 165 s and the right-hand
 | Solver integration: free stream, linear exactness, idempotent ghost fill, partitioning and staged (multi-device) path, frozen receivers and holes (explicit, implicit, SA + JFNK) | `tests/test_overset_solver.py` | free stream to 1e-12; linear fields to 1e-11; bitwise equal for 1/2/3 partitions and the staged path; zero corrections at receivers and holes |
 | Unsteady Navier–Stokes MMS on a background box with a finer patch rotated about z and x (six overset faces), explicit, 3 partitions | `mms_order.py --overset` | see below |
 | TMR NACA 0012, α = 10°, SA: inner family II C-grid in a Cartesian background vs the point-matched grid of the same level | `overset_naca0012.py` | see below |
+| Off-body bricks (O4): merged boxes partition the bricks with full shared faces, levels nest and reach the far field, face conditions; cylinder and rotated cube through the solver | `tests/test_offbody.py` | exact partition; every level covers the finer one plus its buffer; free stream to 1e-12 in 3D levels of several boxes; implicit iterations bitwise equal for 1 and 3 partitions |
+| TMR NACA 0012 as above with off-body bricks instead of the stretched background | `overset_naca0012.py --offbody` | see below |
+| Ames DPW-8 CRM L1 near-body grids (67, 7.84 M cells) with off-body bricks from `$GBRICK` (DS 8.14 in, DFAR 120 000 in, y = 0 symmetry; 16-cell bricks) and the aircraft cut (offset 33 in = XDELTA, mirror y = 0) | development script (not in the repository) | 11 levels, 356 blocks, 2.79 M off-body cells, 1 506 interfaces (0.1 s); classification 483 s on the CPU, 23 fringe iterations. Orphans 8 426, all near the wall in near-body grids (92 % in the first 15 cell layers), against 183 839 without off-body grids (172 k beyond the outer faces); none in the off-body grids; no near-wall receiver takes an off-body donor |
 
 MMS (`mms_order.py --overset`; background n³ on [0, 1]³, patch n³ on a cube of side 0.4, dt = 0.02/n),
 L2 order of ρ, u, v, w, p between n = 16 and 32: 1.96, 2.12, 2.10, 2.07, 2.03 (Roe dissipation:
@@ -379,3 +382,19 @@ On II.5 it is 0.03 % in C_L, 0.4 % in C_D and 0.3 % in C_m. The C_D difference i
 on every level (viscous drag within 0.9 %, 0.08 %, 0.05 %); its source (the outer field and the wake
 beyond 1.5 c are resolved by a different grid) has not been isolated. CPU, one core: II.5 284 s
 (matched 204 s).
+
+NACA 0012 with off-body bricks (`overset_naca0012.py --levels 7,6,5 --offbody`; 16-cell bricks, level-1
+spacing equal to the background core spacing, far field at 500 c; 9–10 levels, one block each in 2D):
+
+| level | off-body cells | iterations (background) | C_L bricks | background | matched | C_D bricks | background | matched |
+|---|---|---|---|---|---|---|---|---|
+| II.7 | 13 312 | 1 022 (444) | 1.03776 | 1.03847 | 1.05431 | 0.024779 | 0.024611 | 0.024391 |
+| II.6 | 14 848 | 963 (429) | 1.07812 | 1.07752 | 1.08261 | 0.015129 | 0.015084 | 0.014725 |
+| II.5 | 39 936 | 915 (428) | 1.08773 | 1.08747 | 1.08715 | 0.012731 | 0.012769 | 0.012719 |
+
+The bricks and the single background agree to 0.0007 in C_L and 0.7 % in C_D at every level; on II.5 the
+bricks are within 0.0006 (C_L) and 0.1 % (C_D) of the point-matched grid. Every run converged to a
+residual drop below 5e-12 with no orphans, but in about 2.2 times the iterations: the far field reaches
+the airfoil through 9 overset level boundaries, each lagged by one iteration, where the background was one
+block with lines across it. Jacobian-free FGMRES (default settings) did not help: 2 033 iterations on II.7,
+with the bricks still unmerged.

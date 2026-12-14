@@ -259,3 +259,22 @@ def test_near_wall_projection():
     dr, dd = distances(res)
     near = dr < 2e-3
     np.testing.assert_allclose(dd[near], dr[near], rtol=0.01)
+
+
+def test_no_donors_inside_the_cut_region():
+    """A half O-grid (closed by the mirror plane y = 0, as a half model) whose lateral faces are
+    overset, so its near-wall ghosts beyond them have no near-body donor, in a coarse background
+    cut with an offset: coarse background cells whose centroids lie outside the cut but whose
+    dual cells reach the wall must not donate inside the cut region; those receivers are orphans
+    instead."""
+    blocks = [_ogrid(17, 13, 0.5, 1.5, 0.0, np.pi), _cartesian(4, half=3.0)]  # background cells 1.5 > body
+    comp = [Component("half cylinder", blocks=[0], walls=[(0, 2)])]
+    parents, _, res = _system(blocks, {(0, 0), (0, 1), (0, 3)}, comp, hole_offset=0.3, mirror=((1, 0.0),))
+    cent = padded_centroids(parents[0].xp)
+    orphans = {tuple(i) for b, o in res.orphans if b == 0 for i in o.tolist()}
+    assert res.stats["orphans"] > 0 and orphans
+    for d in res.donors:
+        if d.recv == 0 and d.donor == 1:
+            interp = np.array([tuple(i) not in orphans for i in d.recv_idx.tolist()])
+            r = np.hypot(*cent[tuple(d.recv_idx[interp].T)][:, :2].T)
+            assert r.min() > 0.8 - 1e-9  # interpolated receivers lie outside the cylinder + offset

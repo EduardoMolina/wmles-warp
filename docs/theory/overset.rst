@@ -51,6 +51,11 @@ A component cuts the interior cells of every block it does not own. The cut can 
 ``hole_offset``, which also cuts the cells closer than that distance outside the surface, as OVERFLOW's XDELTA
 does. Without an offset, the fringe of the hole lies inside the body, where no grid has donors.
 
+The cut also restricts the donors. A block that a component cuts never donates to a point inside the component's
+cut region (the body and the offset), even through a dual cell whose corner centroids all lie outside it. Without
+this rule a coarse cell that straddles the offset, such as an off-body cell hundreds of first-cell heights across,
+would donate to wall-adjacent cells that have no other donor, and hide them as orphans.
+
 Hole masks can also be imported. An OVERFLOW ``grid.in`` marks whole hole columns with IBLANK 0, and a cell is a
 hole when one of its 8 nodes is (:src:`grid/overset.py:holes_from_iblank`).
 
@@ -133,6 +138,30 @@ receiver also needs a donor smaller than itself. The fixed point is found by ite
 
 The set of optional receivers only shrinks, so the iteration ends. Mandatory receivers left without a donor are
 *orphans*. They take the nearest field cell of another grid, with a warning.
+
+Off-body bricks
+---------------
+
+Far from the bodies the grid can be generated: levels of uniform Cartesian bricks, after OVERFLOW's
+off-body grids (:src:`grid/offbody.py`). Level :math:`n` has the spacing :math:`h_n = h_1\,2^{n-1}` and every
+brick has ``brick`` cells per edge, so a brick of level :math:`n+1` covers exactly :math:`2 \times 2 \times 2` bricks
+of level :math:`n`. All levels share one lattice, anchored at the origin and at the symmetry plane.
+
+* Level 1 holds the bricks that contain a node of the grid file, or lie within ``buffer`` cells of one.
+* Level :math:`n+1` holds the bricks that contain a brick of level :math:`n`, or lie within ``buffer`` cells (of
+  level :math:`n+1`) of one, so the region about doubles per level.
+* Every level is clipped to the far-field box, the bounding box of the grid file enlarged by ``far``, which starts
+  at the symmetry plane. The levels stop when one fills the box.
+
+The bricks of a level are merged into boxes along the lattice planes where the occupancy of the level changes
+anywhere (a tensor-product cut). Every box is then uniformly occupied, and two boxes share a full face or none, so
+they are joined by the ordinary 1-to-1 interfaces. A level that is itself a box of bricks becomes one block, and
+the implicit lines cross it. The boundary faces of a box are far field on the box boundary, slip on the symmetry
+plane (and at the span ends of a 2D case), and overset elsewhere.
+
+No hole cutting between levels is needed. A coarse cell inside a finer level has smaller donors there, so the
+overlap minimization makes it an optional receiver, and the fringe iteration turns all but its fringe into holes.
+The bodies cut the bricks like any block that is not theirs.
 
 Solver integration
 ------------------

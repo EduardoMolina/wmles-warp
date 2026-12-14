@@ -284,3 +284,17 @@ Stretching a 2D wall for the winding number broke float32
    1e-5 of the vector lengths, and Warp's float32 solid angles cancel.
 :Change: A stretch to 100 times the in-plane size. The ends then change the winding number by less than 1e-4.
 :Evidence: ``test_inside_surface_mirror_and_extrusion``.
+
+Coarse off-body cells straddling the hole offset hid near-wall orphans
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:Symptom: With off-body bricks around the Ames CRM near-body grids, cut by the aircraft with a 33 in offset, the classification reported no
+   orphans at all. But 7 400 near-body receivers in the first 10 cell layers, most of them ghosts beyond lateral faces at 0.01 in from the
+   wall, interpolated from off-body cells whose stencil base lay 38 to 444 in from the wall.
+:Cause: The cut tests cell centroids. An off-body cell of a coarse level (16 to 260 in) can keep its centroid outside the offset while its
+   dual cell reaches the wall, and the fringe iteration returned such cells to the field as donors for receivers that had no other donor.
+:Change: A block cut by a component never donates to a point inside the component's cut region (body and offset), whatever its stencil
+   corners (:doc:`/theory/overset`).
+:Evidence: ``test_no_donors_inside_the_cut_region`` (a half cylinder in a background coarser than the body: 22 receivers interpolated
+   inside the cut before, 22 orphans after). On the CRM no near-wall receiver takes an off-body donor any more, and the 8 400 near-wall
+   orphans are reported as such, for O6.

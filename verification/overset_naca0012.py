@@ -11,12 +11,16 @@ grid). Uniform spacing ``h_core`` = 0.0667 * 2^(level - 6) c (about the cell siz
 at 0.5 c from the wall) on [-0.8, 1.8] x [-0.8, 0.8], stretched by 1.15 per cell to the Riemann far
 field at |x|, |z| = 500 c (the TMR grids have their far field at about 500 c).
 
+With --offbody (R10 O4) the background is replaced by off-body bricks (grid/offbody.py, the
+solver's overset.offbody) with the same level-1 spacing h_core, ``--brick`` cells per edge, to
+500 c; the coarser levels then blank each other by overlap minimization.
+
 The airfoil cuts the background (generalized winding number), and overlap minimization blanks the
 background where the near-body cells are smaller. The difference to the point-matched result
 should be within the discretization error, i.e. below the level-to-level change.
 
     conda run -n pyvista env PYTHONPATH=src python verification/overset_naca0012.py [--levels 6,5] \
-        [--no-reference] [--out DIR]
+        [--no-reference] [--offbody [--brick 16]] [--out DIR]
 """
 
 from __future__ import annotations
@@ -89,13 +93,21 @@ def background(h_core: float, span: tuple[float, float]) -> np.ndarray:
 
 def solver(level: int, alpha: float = pm.ALPHA, r_out: float = 0.5, x_wake: float = 1.5, h_core: float | None = None,
            max_iterations: int = 3000, rans: dict | None = None, out: str | None = None,
-           log_every: int = 10**6) -> Solver:
+           log_every: int = 10**6, offbody: int | None = None) -> Solver:
+    """``offbody``: bricks of that many cells per edge instead of the stretched background."""
     nb = near_body(level, r_out, x_wake)
     h = 0.0667 * 2.0 ** (level - 6) if h_core is None else h_core
-    bg = background(h, (float(nb[0][0, 0, 0, 1]), float(nb[0][1, 0, 0, 1])))
-    tmp = Path(out) / f"overset_a{alpha:g}_II{level}" if out else Path(tempfile.mkdtemp())
+    tag = "" if offbody is None else f"_ob{offbody}"
+    tmp = Path(out) / f"overset{tag}_a{alpha:g}_II{level}" if out else Path(tempfile.mkdtemp())
     tmp.mkdir(parents=True, exist_ok=True)
-    write_plot3d(tmp / "grid.p3d", nb + [bg])
+    if offbody is None:
+        bg = [background(h, (float(nb[0][0, 0, 0, 1]), float(nb[0][1, 0, 0, 1])))]
+        extra_bc = [{"faces": ["jmin", "jmax", "kmin", "kmax"], "block": 3, "type": "farfield"}]
+        ovs = {}
+    else:
+        bg, extra_bc = [], []
+        ovs = {"offbody": {"spacing": h, "far": FAR, "brick": offbody, "span": "y"}}
+    write_plot3d(tmp / "grid.p3d", nb + bg)
     return Solver(config_from_dict({
         "grid": {"file": "grid.p3d"},
         "flow": {"mach": 0.15, "reynolds": 6e6, "temperature": 300.0, "beta": alpha, "lift_axis": "z",
@@ -111,9 +123,9 @@ def solver(level: int, alpha: float = pm.ALPHA, r_out: float = 0.5, x_wake: floa
             {"faces": ["kmax"], "block": 2, "type": "overset"},
             {"faces": ["jmin"], "block": 0, "type": "overset"},
             {"faces": ["jmax"], "block": 2, "type": "overset"},
-            {"faces": ["jmin", "jmax", "kmin", "kmax"], "block": 3, "type": "farfield"},
+            *extra_bc,
         ],
-        "overset": {"components": [{"name": "naca0012", "blocks": [0, 1, 2]}]},
+        "overset": {"components": [{"name": "naca0012", "blocks": [0, 1, 2]}], **ovs},
         "run": {"log_every": log_every}, "output": {"dir": str(tmp / "out")},
         "parallel": {"devices": ["cpu"], "partitions": 1}}, case_dir=tmp))
 
@@ -136,6 +148,8 @@ def main():
     ap.add_argument("--h-core", type=float, default=None, help="background core spacing (default 0.0667 * 2^(level-6))")
     ap.add_argument("--rans", default="{}", help="extra rans settings (YAML), e.g. '{linear_solver: fgmres}'")
     ap.add_argument("--no-reference", action="store_true", help="skip the point-matched run of the same level")
+    ap.add_argument("--offbody", action="store_true", help="off-body bricks instead of the stretched background")
+    ap.add_argument("--brick", type=int, default=16, help="off-body brick size (cells per edge)")
     ap.add_argument("--log-every", type=int, default=10**6)
     ap.add_argument("--out", default=None, help="keep the output (flow with iblank, forces.dat) under this directory")
     args = ap.parse_args()
@@ -143,9 +157,11 @@ def main():
     rans = yaml.safe_load(args.rans) or {}
     for lev in (int(v) for v in args.levels.split(",")):
         s, st, c, ok, dt = run(lev, alpha=args.alpha, r_out=args.r_out, x_wake=args.x_wake, h_core=args.h_core,
-                               rans=rans, out=args.out, log_every=args.log_every)
-        n = [b.ncells for b in s.subs]
-        print(f"overset II.{lev}: near-body {sum(n[:3])} + background {n[3]} cells; {st['field']} field, "
+                               rans=rans, out=args.out, log_every=args.log_every,
+                               offbody=args.brick if args.offbody else None)
+        n = [sb.ncells for sb in s.subs]
+        print(f"overset II.{lev}: near-body {sum(n[:3])} + {'off-body' if args.offbody else 'background'} "
+              f"{sum(n[3:])} cells; {st['field']} field, "
               f"{st['receivers']} receivers, {st['holes']} holes, {st['orphans']} orphans; {s.step} iterations"
               f"{'' if ok else ' (not converged)'}, residual drop {s.implicit.history[-1][2] / s.implicit.history[0][2]:.1e}"
               f", {dt:.0f} s")

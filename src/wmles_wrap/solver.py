@@ -71,7 +71,27 @@ def load_grid(cfg: CaseConfig) -> SplitGrid:
         if _handedness(grid.blocks[b]) < 0:
             log.warning("block %d is left-handed; reversing k index", b)
             grid.flip_k(b)
+    if cfg.overset is not None and cfg.overset.offbody is not None:
+        add_offbody_bricks(grid, cfg)
     return grid
+
+
+def add_offbody_bricks(grid: SplitGrid, cfg: CaseConfig) -> None:
+    """Append the off-body bricks (grid/offbody.py) to the grid, with the patch labels of their
+    boundary faces (config.OFFBODY_BCS) and file block -1."""
+    from .grid.offbody import FACE_LABELS, OffBodyOptions, level_summary, offbody_bricks
+
+    ob, sc = cfg.overset.offbody, cfg.grid_scale
+    opt = OffBodyOptions(spacing=ob.spacing * sc, far=ob.far * sc, brick=ob.brick, buffer=ob.buffer,
+                         symmetry=None if ob.symmetry is None else ("xyz".index(ob.symmetry.axis), ob.symmetry.value * sc),
+                         span=None if ob.span is None else "xyz".index(ob.span))
+    bricks = offbody_bricks(grid.blocks, opt)
+    for br in bricks:
+        grid.blocks.append(br.x)
+        grid.labels.append({f: (FACE_LABELS[t],) for f, t in br.faces.items()})
+        grid.origin.append((-1, (0, 0, 0)))
+    log.info("off-body bricks: %s", ", ".join(f"level {n}: {nb} blocks, {nc:,} cells"
+                                              for n, nb, nc in level_summary(bricks)))
 
 
 def check_imported_interfaces(grid: SplitGrid, interfaces) -> None:
@@ -916,7 +936,9 @@ class Solver:
         for b, x in enumerate(self.parent_blocks):
             fb, lo = self.grid.origin[b]
             lab = {FACE_NAMES[f]: "/".join(v) for f, v in sorted(self.grid.labels[b].items())}
-            if split or lab:
+            if fb < 0:
+                lines.append(f"  parent {b:3d} = off-body brick, patches {lab}")
+            elif split or lab:
                 rng = ", ".join(f"{l}:{l + n - 1}" for l, n in zip(lo, x.shape[:3]))
                 lines.append(f"  parent {b:3d} = file block {fb} nodes [{rng}] patches {lab}")
         lines += [

@@ -486,6 +486,20 @@ class OversetMirrorCfg:
 
 
 @dataclass
+class OffBodyCfg:
+    """Off-body Cartesian bricks generated around the grid file's blocks (grid/offbody.py, after
+    OVERFLOW's $GBRICK): levels of cubic bricks, the cell size doubling per level, to the far field."""
+
+    spacing: float  # level-1 cell size (grid-file units; OVERFLOW DS)
+    far: float  # far-field distance from the bounding box of the grid file's blocks (grid-file units; OVERFLOW DFAR)
+    brick: int = 16  # cells per brick edge (CRM L1: 16 gives 2.8 M off-body cells, 32 gives 7.9 M)
+    buffer: int = 4  # cells of each level beyond the finer level (level 1: beyond the grid file's nodes)
+    # symmetry plane: no bricks below it, slip faces on it (OVERFLOW I_YMIN: {axis: y, value: 0})
+    symmetry: OversetMirrorCfg | None = None
+    span: str | None = None  # 2D cases: x | y | z, one cell across the span of the grid file's blocks (slip ends)
+
+
+@dataclass
 class OversetCfg:
     """Overset (chimera) grids (grid/overset.py, parallel/overset.py): faces with the boundary type
     overset take values interpolated from the other grids."""
@@ -500,6 +514,9 @@ class OversetCfg:
     wall_gap: float = 0.0  # near-wall projection between walls closer than this (grid-file units; 0: off)
     wall_blend: float | None = None  # wall distance where the projection fades out (grid-file units; default 20 wall_gap)
     wall_angle: float = 60.0  # largest angle (degrees) between the normals of two walls taken as one surface
+    # off-body bricks around the grid file's blocks; their faces get the BC types overset, farfield
+    # and slip (patch labels offbody_overset, offbody_farfield, offbody_slip)
+    offbody: OffBodyCfg | None = None
 
 
 @dataclass
@@ -521,8 +538,24 @@ def has_overset(cfg: "CaseConfig") -> bool:
     return any(b.type == "overset" for b in cfg.boundaries)
 
 
+OFFBODY_BCS = (("offbody_overset", "overset"), ("offbody_farfield", "farfield"), ("offbody_slip", "slip"))
+
+
 def _validate_overset(cfg: "CaseConfig", choice) -> None:
     o = cfg.overset
+    if o is not None and o.offbody is not None:
+        ob = o.offbody
+        if ob.spacing <= 0 or ob.far <= 0 or ob.brick < 2 or not 1 <= ob.buffer < ob.brick:
+            raise ConfigError("overset.offbody: need spacing, far > 0, brick >= 2 and 1 <= buffer < brick")
+        if ob.symmetry is not None:
+            choice(ob.symmetry.axis, ("x", "y", "z"), "overset.offbody.symmetry.axis")
+        if ob.span is not None:
+            choice(ob.span, ("x", "y", "z"), "overset.offbody.span")
+            if ob.symmetry is not None and ob.symmetry.axis == ob.span:
+                raise ConfigError("overset.offbody: the symmetry axis cannot be the span axis")
+        # the brick faces' conditions, last so that they win over entries without patches
+        have = {p for b in cfg.boundaries for p in b.patches}
+        cfg.boundaries += [BoundaryCfg(type=t, patches=[lab]) for lab, t in OFFBODY_BCS if lab not in have]
     if not has_overset(cfg):
         if o is not None:
             raise ConfigError("overset given but no boundary has type overset")

@@ -4,7 +4,7 @@ Overset grids
 Overset (chimera) grids overlap instead of meeting at interfaces. A body grid can then be meshed on its own and
 placed in a background grid. The solver computes the connectivity at setup: the hole cutting, the receivers and
 their donors. The method is in the :doc:`theory manual </theory/overset>`. Overset grids are part of R10, which is
-still in progress: forces on overlapping walls (O5) and the OVERFLOW-style off-body bricks (O4) are not done yet.
+still in progress: forces on overlapping walls (O5) are not done yet.
 
 Setting up a case
 -----------------
@@ -44,6 +44,32 @@ Options of :cfg:`overset`:
   other grid's boundary layer.
 
 Lengths are in grid-file units, before :cfg:`grid.scale`.
+
+Off-body grids
+--------------
+
+Instead of a background block in the grid file, :cfg:`overset.offbody` generates Cartesian off-body grids around
+the grid file's blocks, as OVERFLOW does with ``$GBRICK``: levels of cubic bricks whose cell size doubles per level,
+out to the far field. For the NASA Ames DPW-8 grid system (``run.0.inp``: ``DS``, ``DFAR``, ``I_YMIN``):
+
+.. code-block:: yaml
+
+   overset:
+     components:
+       - {name: aircraft, blocks: [0, 1, 2]}
+     offbody: {spacing: 8.14387, far: 120000, symmetry: {axis: y, value: 0}}
+
+* ``spacing`` is the cell size of the finest level, ``far`` the distance from the grid file's bounding box to the
+  far field.
+* ``brick`` is the number of cells per brick edge (default 16). The bricks of a level are merged into larger blocks
+  where they form boxes.
+* ``buffer`` is the number of cells each level extends beyond the finer one (default 4).
+* ``symmetry`` is a symmetry plane: the bricks start at it, with slip faces there. Near-body grids may cross it.
+* ``span`` makes the bricks 2D, one cell across the span of the grid file's blocks, with slip faces at the ends.
+
+The brick faces get the boundary types ``overset``, ``farfield`` and ``slip`` through the patch labels
+``offbody_overset``, ``offbody_farfield`` and ``offbody_slip``. The bricks are appended after the grid file's
+blocks, so the block indices of the file are unchanged. The setup log lists the blocks and cells per level.
 
 Setup log and output
 --------------------

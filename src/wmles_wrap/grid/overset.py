@@ -563,7 +563,7 @@ def holes_from_iblank(grid, iblank: list[np.ndarray | None]) -> list[np.ndarray 
     out = []
     for b, x in enumerate(grid.blocks):
         fb, lo = grid.origin[b]
-        ib = iblank[fb]
+        ib = iblank[fb] if 0 <= fb < len(iblank) else None  # fb -1: off-body brick
         if ib is None:
             out.append(None)
             continue
@@ -780,22 +780,34 @@ def build_overset(parents: list[SubBlock], interfaces, overset_faces: set[tuple[
             v = L.view(H0, b)
             v[ng:-ng, ng:-ng, ng:-ng] = holes[b]
     xs = [p.x for p in parents]
+    query = interior | rg
+    # cut regions: a block cut by a component never donates inside it (body + hole_offset), even
+    # through a dual cell whose corners lie outside (coarse cells straddling the offset)
+    cut_region = []
     for comp in components:
         surf = component_surface(xs, comp.walls, opt.mirror)
         cut = np.isin(L.block, [b for b in range(nb) if b not in set(comp.blocks)]) & interior & ~H0
         idx = np.flatnonzero(cut)
         H0[idx[inside_surface(cent[idx], surf, opt.hole_offset)]] = True
+        own = np.isin(L.block, list(comp.blocks)) & query
+        region = np.zeros(L.n, dtype=bool)
+        idx = np.flatnonzero(own)
+        region[idx[inside_surface(cent[idx], surf, opt.hole_offset)]] = True
+        cut_region.append((set(comp.blocks), region))
     n_cut = int(H0.sum())
     log.info("overset: %d padded cells, %d holes cut (%.1f s)", L.n, n_cut, time.perf_counter() - t0)
 
     # 3. donor candidates
     tol = opt.weight_tol
     cq, cs, cw, cz, cb, cbase = [], [], [], [], [], []
-    query = interior | rg
     proj = _wall_projection(L, [p.xp for p in parents], walls, query, cent, opt) if opt.wall_gap > 0 else None
     for b in range(nb):
         locator = DonorBlock(cent[L.off[b] : L.off[b + 1]].reshape(L.P[b] + (3,)))
-        qids = np.flatnonzero(query & (group[L.block] != group[b]))
+        allowed = query & (group[L.block] != group[b])
+        for owners, region in cut_region:
+            if b not in owners:
+                allowed &= ~region
+        qids = np.flatnonzero(allowed)
         qids = qids[locator.in_box(cent[qids], margin=opt.wall_gap if proj is not None else 0.0)]
         pts = cent[qids]
         if proj is not None:  # near the wall (where it matters) a point moves by about wall_gap at most

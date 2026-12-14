@@ -29,7 +29,7 @@ LES roadmap is in [plan.md](plan.md), and code conventions are in [CLAUDE.md](..
 | R7 | DDES / IDDES | not started |
 | R8 | Mesh deformation: jig → flight mesh (twist and bending about an elastic axis), static aeroelastic coupling with an equivalent beam, then general surface → volume | in progress (branch `rans-r8`): beam solver (BDF reader, 12×12 frame elements, modal), beam ↔ surface transfer, IDW volume deformation, `Solver.update_grid`/`set_incidence`, prescribed tables (step 1), the coupling loop with a C_L driver and the NASTRAN SOL 101/103 verification done; `rans-r6` merged; moving-grid URANS and motion modes done, linearized frequency domain (LFD) solver, generalized aerodynamic forces and p-k flutter done; open: the CRM Case 2a run, the CRM GAFs and flutter (GPU node), BSCW (grid to be supplied), forced-motion URANS of the NACA 64A010 CT6 |
 | R9 | Discrete adjoint and shape gradients | target; design rules apply from R0 |
-| R10 | Chimera (overset) grids for wing/fuselage/tail configurations | started (branch `rans-r10` from `rans-r8`): O0 done (the OVERFLOW files of the NASA Ames DPW-8 jig wing-body L1 decoded and read: `grid.overflow`, `io/overflow.py`); O1 done (`grid/overset.py`: hole cutting, overlap minimization, donor search with near-wall projection); O2 done (`overset` BC and `overset:` config, `parallel/overset.py` interpolation and masks in the explicit, line, FGMRES and SA paths; iblank output); O3 done (MMS second order across overset boundaries, NACA 0012 overset vs point-matched within the discretization error); O4 (off-body bricks) next |
+| R10 | Chimera (overset) grids for wing/fuselage/tail configurations | started (branch `rans-r10` from `rans-r8`): O0 done (the OVERFLOW files of the NASA Ames DPW-8 jig wing-body L1 decoded and read: `grid.overflow`, `io/overflow.py`); O1 done (`grid/overset.py`: hole cutting, overlap minimization, donor search with near-wall projection); O2 done (`overset` BC and `overset:` config, `parallel/overset.py` interpolation and masks in the explicit, line, FGMRES and SA paths; iblank output); O3 done (MMS second order across overset boundaries, NACA 0012 overset vs point-matched within the discretization error); O4 done (`grid/offbody.py`: levels of lattice bricks merged into boxes, `overset.offbody`; donors never inside a component's cut region); O5 (overlapping walls) next |
 
 ## Hardware
 
@@ -1194,8 +1194,8 @@ grids are generated here too.
 | O1 | `grid/overset.py`: component hole cutting (generalized winding number, symmetry mirrored), imported OVERFLOW hole columns, overlap minimization, L1 fringe iteration, donor search (k-d tree + stencil walk + Newton in a Warp kernel), near-wall projection, orphan report | done |
 | O2 | Solver integration: `overset` BC, `overset:` config, `OversetExchanger` (W, ν̃; μ_t follows), masks in the explicit update, line assembly, FGMRES, norms; iblank output; tests: free stream, linear exactness, idempotent ghosts, partition and staged-path independence, frozen receivers | done |
 | O3 | Verification: MMS order with an overlapping rotated patch (`mms_order.py --overset`), TMR NACA 0012 inner C-grid + Cartesian background vs point-matched (`overset_naca0012.py`) | done |
-| O4 | OVERFLOW-style off-body bricks (`grid/offbody.py`): lattice-aligned bricks per level, 2:1 between levels, same-level bricks point-matched | next |
-| O5 | Overlapping walls in forces and surface output: face weights from MIXSUR subsets/priorities, or finer face wins; wetted-area check | |
+| O4 | OVERFLOW-style off-body bricks (`grid/offbody.py`, `overset.offbody`): lattice-aligned bricks per level, cell size doubling per level, merged into boxes along the planes where the occupancy changes (full shared faces, 1-to-1 interfaces); interface detection with a centroid k-d tree | done |
+| O5 | Overlapping walls in forces and surface output: face weights from MIXSUR subsets/priorities, or finer face wins; wetted-area check | next |
 | O6 | CRM jig wing-body L1 on the GPU node; hole/fringe comparison with XINTOUT; forces vs the point-matched L1 and DPW-8 OVERFLOW | |
 
 O1 on the 67 Ames near-body grids (CPU, no off-body grids yet): 7.84 M cells, 1.45 M imported hole
@@ -1221,6 +1221,17 @@ O3 results (verification/README.md, R10):
   background to 500 c: residual drop below 5e-12 on every level, no orphans. Overset − matched
   C_L −0.0158, −0.0051, +0.0003 and C_D +2.2e-4, +3.6e-4, +0.5e-4 (pressure drag), below the
   level-to-level change at every level; on II.5 0.03 % in C_L and 0.4 % in C_D.
+
+O4 results (verification/README.md, R10):
+- NACA 0012 with 16-cell off-body bricks instead of the stretched background: forces within 0.0007
+  (C_L) and 0.7 % (C_D) of the background at every level, II.5 within 0.0006 / 0.1 % of the
+  point-matched grid; machine zero, no orphans, but about 2.2 times the iterations (9 overset level
+  boundaries, each lagged one iteration; FGMRES with the default settings did not help). To revisit
+  if it matters on the CRM: implicit coupling of the level boundaries.
+- CRM L1 with bricks from `$GBRICK` (16-cell bricks: 2.79 M off-body cells; 32-cell: 7.9 M): the
+  172 k orphans beyond the near-body outer faces are gone; 8 426 near-wall orphans remain (O6).
+  Without the cut-region donor rule they were hidden by coarse off-body donors up to 444 in away
+  (docs/verification/findings.rst).
 
 Later: overset on multigrid coarse levels, donor search on deforming or moving grids (R8, LFD),
 the transposed interpolation (R9), and a GPU donor search if the host search is too slow.
